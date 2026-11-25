@@ -3600,3 +3600,274 @@ test('MATOU_FOREMAN_ROLES_FILE drives roles/guide output, disabled agent block, 
   assert.equal(blockedSub.code, 1);
   assert.match(blockedSub.stderr, /禁止再次派活/);
 });
+
+function writeMatouRoles(f, settings) {
+  f.env.MATOU_FOREMAN_ROLES_FILE = path.join(f.root, 'dispatch-roles.json');
+  fs.writeFileSync(f.env.MATOU_FOREMAN_ROLES_FILE, JSON.stringify({ version: 1, ...settings }));
+}
+
+test('Matou defaults select the configured Agent and supervise its actual CLI invocation', async (t) => {
+  const f = fixture(t, 'ok');
+  writeForemanConfig(f, { agent: 'codex', model: 'best', effort: 'medium', idleMin: 11, maxMin: 50, askWaitMin: 9, retries: 3 });
+  writeMatouRoles(f, {
+    defaultAgent: 'dsh', idleMin: 1.5, maxMin: 30, askWaitMin: 5, retries: 0,
+    allowSubDispatch: false,
+    agents: [{ id: 'codex', model: 'gpt-6.1-sol', effort: 'high' }, { id: 'dsh', model: 'pro', effort: 'max', mode: 'explicit' }],
+  });
+  const config = JSON.parse((await f.run(['config'])).stdout);
+  assert.equal(config.matouRolesPath, f.env.MATOU_FOREMAN_ROLES_FILE);
+  assert.deepEqual(config.defaults, {
+    ...builtinForemanDefaults, agent: 'dsh', model: 'pro', effort: 'max',
+    idleMin: 1.5, maxMin: 30, askWaitMin: 5, retries: 0, allowSubDispatch: false,
+  });
+  for (const cmd of ['roles', 'guide']) {
+    assert.match((await f.run([cmd])).stdout, /\*\*DSH\*\*（默认兜底主力/);
+  }
+
+  const started = await f.run(['start', 'task', '--cd', f.root], 'uses saved settings');
+  assert.equal(started.code, 0, started.stderr);
+  const { idleMin, maxMin, askWaitMin, retries } = f.state().options;
+  assert.deepEqual({ idleMin, maxMin, askWaitMin, retries }, { idleMin: 1.5, maxMin: 30, askWaitMin: 5, retries: 0 });
+  assert.equal(f.state().agent, 'dsh');
+  assert.match(f.calls()[0].patch, /model: "deepseek-v4-pro"/);
+  assert.match(f.calls()[0].patch, /reasoningEffort: "max"/);
+  assert.match(f.calls()[0].prompt, /最长 5 分钟/);
+
+  const overridden = await f.run(['start', 'cli', '--cd', f.root, '--agent', 'codex',
+    '--model', 'gpt-6.1-terra', '--effort', 'xhigh', '--idle-min', '2', '--max-min', '40',
+    '--ask-wait-min', '6', '--retries', '2'], 'uses CLI overrides');
+  assert.equal(overridden.code, 0, overridden.stderr);
+  const state = f.state('cli');
+  assert.equal(state.agent, 'codex');
+  for (const [key, value] of Object.entries({ model: 'gpt-6.1-terra', effort: 'xhigh', idleMin: 2, maxMin: 40, askWaitMin: 6, retries: 2 })) {
+    assert.equal(state.options[key], value, key);
+  }
+  assert.ok(f.calls()[1].argv.includes('model_reasoning_effort="xhigh"'));
+});
+
+test('Matou legacy and invalid settings fall back field by field', async (t) => {
+  const f = fixture(t);
+  const agents = [{ id: 'agy' }, { id: 'codex', enabled: false }, { id: 'dsh' }];
+  const configFile = writeForemanConfig(f, { agent: 'agy', idleMin: 1.25, maxMin: 55, askWaitMin: 7, retries: 4 });
+  const defaults = async () => JSON.parse((await f.run(['config'])).stdout).defaults;
+  writeMatouRoles(f, { agents });
+  const legacy = await defaults();
+  assert.deepEqual([legacy.agent, legacy.idleMin, legacy.maxMin, legacy.askWaitMin, legacy.retries], ['agy', 1.25, 55, 7, 4]);
+
+  for (const invalidDefault of ['codex', 'unknown']) {
+    writeMatouRoles(f, { agents, defaultAgent: invalidDefault, idleMin: 601, maxMin: '60', askWaitMin: 0, retries: 1.5 });
+    const invalid = await defaults();
+    assert.deepEqual([invalid.agent, invalid.idleMin, invalid.maxMin, invalid.askWaitMin, invalid.retries], ['dsh', 1.25, 55, 7, 4]);
+  }
+
+  fs.unlinkSync(configFile);
+  writeMatouRoles(f, { agents });
+  const builtins = await defaults();
+  assert.deepEqual([builtins.agent, builtins.idleMin, builtins.maxMin, builtins.askWaitMin, builtins.retries], ['dsh', 10, 45, 10, 3]);
+});
+
+test('Matou Codex speed resolves once by the same precedence in CLI arguments and the HUD', async (t) => {
+  const f = fixture(t, 'ok');
+  f.env.MATOU_AGENT_STATUS_DIR = path.join(f.root, 'agents');
+  fs.mkdirSync(f.env.MATOU_AGENT_STATUS_DIR);
+  const cases = [
+    { role: 'default', env: ' priority ', expected: 'priority', label: ' · 优先' },
+    { role: 'fast', env: 'ultrafast', expected: 'ultrafast', label: ' · 超快' },
+    { role: 'fast', env: ' default ', expected: 'fast', label: ' · 快速' },
+    { role: 'ultrafast', env: '  ', expected: 'ultrafast', label: ' · 超快' },
+    { role: 'fast', env: 'priority', cli: 'default', expected: 'default', label: '' },
+    { role: 'fast', env: 'priority', cli: 'flex', expected: 'flex', label: ' · 弹性' },
+  ];
+  for (const [index, { role, env, cli, expected, label }] of cases.entries()) {
+    const task = `speed-${index}`;
+    f.env.CODEX_SERVICE_TIER = env;
+    writeMatouRoles(f, { agents: [{ id: 'codex', model: 'gpt-6.1-terra', effort: 'medium', speed: role }] });
+    const result = await f.run(['start', task, '--cd', f.root, ...(cli ? ['--speed', cli] : [])], 'check speed');
+    assert.equal(result.code, 0, result.stderr);
+    assert.ok(f.calls()[index].argv.includes(`service_tier="${expected}"`));
+    const status = JSON.parse(fs.readFileSync(path.join(f.env.MATOU_AGENT_STATUS_DIR, `codex-${task}.json`), 'utf8'));
+    assert.equal(status.label, `Codex：${task}（gpt-6.1-terra · 中档推理${label}）`);
+  }
+  for (const args of [['start', 'invalid', '--cd', f.root], ['send', 'speed-0'], ['resume', 'speed-0']]) {
+    const invalid = await f.run([...args, '--speed', 'invalid'], 'invalid speed');
+    assert.equal(invalid.code, 1);
+    assert.match(invalid.stderr, /Usage:/);
+  }
+  assert.equal(f.calls().length, cases.length);
+});
+
+test('Matou send and resume refresh supervision, speed and DSH delegation while keeping the current Agent and model', async (t) => {
+  const f = fixture(t, 'ok');
+  const agents = [{ id: 'codex', model: 'gpt-6.1-terra', effort: 'high', speed: 'fast' }, { id: 'dsh', mode: 'auto' }];
+  writeMatouRoles(f, { agents });
+  const started = await f.run(['start', 'task', '--cd', f.root], 'start');
+  assert.equal(started.code, 0, started.stderr);
+  assert.match(f.calls()[0].prompt, /交给 DSH 子代理/);
+  await until(() => !alive(f.state().supervisorPid));
+
+  agents[0] = { ...agents[0], model: 'gpt-6.1-sol', effort: 'medium', speed: 'ultrafast' };
+  writeMatouRoles(f, { agents, defaultAgent: 'dsh', allowSubDispatch: false, idleMin: 14, maxMin: 65, askWaitMin: 12, retries: 0 });
+  const sent = await f.run(['send', 'task', '--max-min', '17'], 'continue');
+  assert.equal(sent.code, 0, sent.stderr);
+  const afterSend = f.state();
+  assert.equal(afterSend.agent, 'codex');
+  for (const [key, value] of Object.entries({ model: 'gpt-6.1-terra', effort: 'high',
+    idleMin: 14, maxMin: 17, askWaitMin: 12, retries: 0, serviceTier: 'ultrafast' })) {
+    assert.equal(afterSend.options[key], value, key);
+  }
+  assert.deepEqual(afterSend.options.subDispatchPeers, []);
+  assert.ok(f.calls()[1].argv.includes('service_tier="ultrafast"'));
+  assert.match(f.calls()[1].prompt, /最长 12 分钟/);
+  assert.doesNotMatch(f.calls()[1].prompt, /交给 DSH 子代理/);
+  await until(() => !alive(f.state().supervisorPid));
+
+  agents[1].role = '审核已完成的界面改动';
+  writeMatouRoles(f, { agents, allowSubDispatch: true, idleMin: -1, retries: 2 });
+  const resumed = await f.run(['resume', 'task', '--speed', 'default'], 'continue');
+  assert.equal(resumed.code, 0, resumed.stderr);
+  assert.equal(f.state().options.idleMin, 14);
+  assert.equal(f.state().options.retries, 2);
+  assert.ok(f.calls()[2].argv.includes('service_tier="default"'));
+  assert.match(f.calls()[2].prompt, /交给 DSH 子代理/);
+  assert.match(f.calls()[2].prompt, /审核已完成的界面改动/);
+  await until(() => !alive(f.state().supervisorPid));
+
+  agents[1].mode = 'explicit';
+  writeMatouRoles(f, { agents, allowSubDispatch: true });
+  const namedOnly = await f.run(['send', 'task'], 'continue without auto delegation');
+  assert.equal(namedOnly.code, 0, namedOnly.stderr);
+  assert.doesNotMatch(f.calls()[3].prompt, /交给 DSH 子代理/);
+});
+
+test('Matou default DSH can dispatch an enabled automatic Codex peer at one level only', async (t) => {
+  const f = fixture(t, 'ok');
+  writeMatouRoles(f, {
+    defaultAgent: 'dsh',
+    agents: [
+      { id: 'codex', enabled: true, mode: 'auto', model: 'gpt-6.1-terra', role: '数据库迁移与测试\r\n检查 SQL 回滚' },
+      { id: 'dsh', enabled: true, mode: 'auto', role: '实现界面' },
+      { id: 'agy', enabled: true, mode: 'explicit', role: '独立咨询' },
+    ],
+  });
+  const started = await f.run(['start', 'task', '--cd', f.root], 'delegate tests');
+  assert.equal(started.code, 0, started.stderr);
+  assert.equal(f.state().agent, 'dsh');
+  const prompt = f.calls()[0].prompt;
+  assert.match(prompt, /数据库迁移与测试\n  检查 SQL 回滚/);
+  assert.match(prompt, /start task-codex-01 --agent codex --cd <工作目录>/);
+  assert.match(prompt, /先读完原始交代/);
+  assert.doesNotMatch(prompt, /--agent (?:dsh|agy)/);
+
+  f.env.MATOU_FOREMAN_DEPTH = '1';
+  f.env.MATOU_FOREMAN_PARENT_AGENT = 'dsh';
+  const delegated = await f.run(['start', 'task-codex-01', '--cd', f.root, '--agent', 'codex'], 'run subtask');
+  assert.equal(delegated.code, 0, delegated.stderr);
+  assert.equal(f.state('task-codex-01').agent, 'codex');
+  assert.doesNotMatch(f.calls()[1].prompt, /foreman start 命令|--agent dsh/);
+
+  for (const [depth, parent, target] of [['1', 'dsh', 'dsh'], ['1', 'dsh', 'agy'], ['1', '', 'codex'], ['2', 'dsh', 'codex']]) {
+    f.env.MATOU_FOREMAN_DEPTH = depth;
+    f.env.MATOU_FOREMAN_PARENT_AGENT = parent;
+    const blocked = await f.run(['start', 'blocked', '--cd', f.root, '--agent', target], 'must reject');
+    assert.equal(blocked.code, 1);
+    assert.match(blocked.stderr, /禁止再次派活/);
+  }
+  assert.equal(f.calls().length, 2);
+});
+
+test('Matou Antigravity can dispatch an installed peer while keeping internal subagents disabled', async (t) => {
+  const f = agyFixture(t);
+  f.env.DSH_BIN = path.join(f.root, 'missing-dsh');
+  writeMatouRoles(f, {
+    defaultAgent: 'agy',
+    agents: [
+      { id: 'agy', mode: 'auto', model: 'gpt-oss-120b-medium' },
+      { id: 'codex', mode: 'auto', role: '实现方案' },
+      { id: 'dsh', mode: 'auto', role: '界面设计' },
+    ],
+  });
+  const task = '长'.repeat(40);
+  const started = await f.run(['start', task, '--cd', f.root], 'verify external peer');
+  assert.equal(started.code, 0, started.stderr);
+  const prompt = f.calls()[0].prompt;
+  const childTask = /start (\S+) --agent codex/.exec(prompt)?.[1];
+  assert.ok(childTask?.endsWith('-codex-01'));
+  assert.equal(Array.from(childTask).length, 40);
+  assert.match(prompt, /遇到 Codex 职责范围内的部分（实现方案）/);
+  assert.match(prompt, /Antigravity 的内部子代理.*禁用/);
+  assert.doesNotMatch(prompt, /--agent dsh|全部自己做/);
+});
+
+test('Antigravity: Neon and Flash select the latest matching Gemini version', async (t) => {
+  const f = agyFixture(t);
+  f.env.FAKE_AGY_MODELS = [
+    'gemini-4.9-neon-high', 'gemini-4.10-neon-high', 'gemini-99-neon-low',
+    'gemini-4.1-flash-low', 'gemini-4.2-flash-low', 'gemini-99-flash-high',
+  ].join('\n');
+  const neon = await f.run(f.start(['--model', 'NeOn']), 'latest neon');
+  assert.equal(neon.code, 0, neon.stderr);
+  assert.equal(f.state().options.model, 'gemini-4.10-neon-high');
+  const flash = await f.run(['start', 'flash', '--cd', f.root, '--agent', 'agy', '--model', 'fLaSh', '--effort', 'low'], 'latest flash');
+  assert.equal(flash.code, 0, flash.stderr);
+  assert.equal(f.state('flash').options.model, 'gemini-4.2-flash-low');
+  assert.equal(agyModelCalls(f).length, 2);
+});
+
+test('Antigravity: Neon Orchestrator and other exact slugs skip the catalog', async (t) => {
+  const f = agyFixture(t);
+  f.env.FAKE_AGY_MODELS_MODE = 'fail';
+  for (const [idx, model] of ['gemini-pro-orchestrator-neon', 'gpt-oss-120b-medium', 'gemini-4-neon-xhigh'].entries()) {
+    const task = `fixed-${idx}`;
+    const result = await f.run(['start', task, '--cd', f.root, '--agent', 'agy', '--model', model], 'exact slug');
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(f.state(task).options.model, model);
+  }
+  assert.equal(agyModelCalls(f).length, 0);
+  assertAgyOrchestratorProtocol(f.calls()[0].prompt, path.join(f.runs, 'fixed-0'));
+  assert.equal(f.agent('codex-fixed-0').label, 'Antigravity：fixed-0（gemini-pro-orchestrator-neon）');
+});
+
+test('Antigravity: family starts remember the Claude family across continuation and re-resolve effort', async (t) => {
+  const f = agyFixture(t);
+  f.env.FAKE_AGY_MODELS = [
+    'claude-opus-5-5-high', 'claude-opus-5-5-xhigh', 'claude-sonnet-5-5-low', 'claude-sonnet-5-5-medium',
+  ].join('\n');
+  writeMatouRoles(f, { defaultAgent: 'agy', agents: [{ id: 'agy', model: 'Claude-Opus-5-5', effort: 'high' }] });
+  const start = await f.run(['start', 'task', '--cd', f.root], 'Opus family from roles');
+  assert.equal(start.code, 0, start.stderr);
+  assert.equal(f.state().options.model, 'claude-opus-5-5-high');
+  assert.equal(f.state().options.modelRequest, 'claude-opus-5-5');
+  await until(() => !alive(f.state().supervisorPid));
+
+  const inherited = await f.run(['send', 'task'], 'inherit');
+  assert.equal(inherited.code, 0, inherited.stderr);
+  assert.equal(f.state().options.modelRequest, 'claude-opus-5-5');
+  assert.equal(agyModelCalls(f).length, 1);
+  await until(() => !alive(f.state().supervisorPid));
+
+  const changed = await f.run(['send', 'task', '--effort', 'xhigh'], 'raise effort');
+  assert.equal(changed.code, 0, changed.stderr);
+  assert.equal(f.state().options.model, 'claude-opus-5-5-xhigh');
+  assert.match(f.feed(), /claude-opus-5-5 → claude-opus-5-5-xhigh（推理档位 xhigh）/);
+  await until(() => !alive(f.state().supervisorPid));
+
+  const switched = await f.run(['send', 'task', '--model', 'CLAUDE-SONNET-5-5', '--effort', 'low'], 'switch family');
+  assert.equal(switched.code, 0, switched.stderr);
+  assert.equal(f.state().options.model, 'claude-sonnet-5-5-low');
+  await until(() => !alive(f.state().supervisorPid));
+  const resumed = await f.run(['resume', 'task', '--effort', 'medium'], 'change Sonnet effort');
+  assert.equal(resumed.code, 0, resumed.stderr);
+  assert.equal(f.state().options.model, 'claude-sonnet-5-5-medium');
+  assert.equal(f.state().options.modelRequest, 'claude-sonnet-5-5');
+  assert.equal(agyModelCalls(f).length, 4);
+});
+
+test('Antigravity: Claude family lookup rejects partial matches and missing effort', async (t) => {
+  const f = agyFixture(t);
+  f.env.FAKE_AGY_MODELS = 'xclaude-opus-5-5-high\nclaude-opus-5-5-high2\nclaude-opus-5-5-low\nclaude-sonnet-5-5-high';
+  const result = await f.run(f.start(['--model', 'claude-opus-5-5']), 'missing Opus high');
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /没有可用的 claude-opus-5-5 模型（推理档位 high）/);
+  assert.equal(agyModelCalls(f).length, 1);
+  assert.equal(fs.existsSync(path.join(f.root, 'fake/calls.jsonl')), false);
+});
