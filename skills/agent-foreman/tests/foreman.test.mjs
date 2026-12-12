@@ -43,6 +43,7 @@ function fixture(t, scenario, defaultRuns = false) {
     FOREMAN_NETTOP: path.join(root, 'missing-nettop'), FAKE_RUNNER: script, FAKE_CODEX_STATE_DIR: records, FAKE_CODEX_SCENARIO: scenario };
   if (defaultRuns) { env.HOME = root; delete env.FOREMAN_RUN_DIR; }
   delete env.MATOU_AGENT_STATUS_DIR;
+  delete env.MATOU_FOREMAN_ROLES_FILE;
   const state = (task = 'task') => JSON.parse(fs.readFileSync(path.join(runs, task, 'state.json'), 'utf8'));
   const calls = () => fs.readFileSync(path.join(records, 'calls.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
   const feed = (task = 'task') => fs.readFileSync(path.join(runs, task, 'feed.log'), 'utf8');
@@ -1274,6 +1275,7 @@ test('default runs directory uses temporary HOME for runner and statusline', (t)
   delete env.FOREMAN_RUN_DIR;
   delete env.CODEX_HOME;
   delete env.MATOU_AGENT_STATUS_DIR;
+  delete env.MATOU_FOREMAN_ROLES_FILE;
   const result = spawnSync(process.execPath, [script, 'start', 'home-test', '--cd', root], { env, input: 'test', encoding: 'utf8', timeout: 10000 });
   assert.equal(result.status, 0, result.stderr);
   assert.ok(fs.existsSync(path.join(root, '.agent-foreman/runs/home-test/state.json')));
@@ -1435,8 +1437,8 @@ test('review separates delivery from acceptance and sends feedback to the next r
   assert.equal(start.code, 0, start.stderr);
   assert.match(start.stdout, /已交付，待验收/);
   assert.doesNotMatch(start.stdout, /验收通过|回复缺少/);
-  assert.match(start.stdout, /交代书可能漏填或留空：目标、实际场景/);
-  assert.match(start.stdout, /交活报告可能漏填或留空：完成情况、实际成果/);
+  assert.match(start.stdout, /交代书可能漏填或留空：用户目标、实现基准、原因与方案、工作边界、验收契约。/);
+  assert.match(start.stdout, /交活报告可能漏填或留空：未完成、未验证和偏离项、验收证据、交付物与额外发现。/);
   const first = f.calls()[0].prompt;
   assert.ok(first.includes(transcript));
   assert.doesNotMatch(first, /do not inline this private text/);
@@ -1447,14 +1449,14 @@ test('review separates delivery from acceptance and sends feedback to the next r
   assert.match(await phase('kickoff', 1), /请升级给用户/);
   const template = (n) => f.run(['guide', 'report', 'task', String(n)]);
   assert.match(first, /guide report task 1/);
-  assert.doesNotMatch(first, /四、验证缺口/);
+  assert.doesNotMatch(first, /一、未完成、未验证和偏离项/);
   const customReport = '## 专用交付清单';
   fs.writeFileSync(path.join(f.root, 'report-template.md'), customReport);
-  assert.match((await template(1)).stdout, /四、验证缺口/);
+  assert.match((await template(1)).stdout, /一、未完成、未验证和偏离项/);
   assert.equal((await f.run(['guide','report'])).stdout, customReport);
   assert.equal((await f.run(['guide','report','../bad','1'])).code, 1);
   fs.writeFileSync(path.join(f.root, 'review.md'), '按样本验收');
-  assert.match(await phase('review', 1), /独立判断/);
+  assert.match(await phase('review', 1), /发起方独立验收/);
   assert.equal((await f.run(['guide','review'])).stdout, '按样本验收');
   const record = (round, action, text) => f.run(['review', 'task', String(round), action], text);
   assert.equal((await record(1, 'decision', '用户需要确认范围')).code, 0);
@@ -1474,13 +1476,13 @@ test('review separates delivery from acceptance and sends feedback to the next r
   assert.equal(await phase('kickoff', 2), '开工先核对样本');
   fs.unlinkSync(path.join(f.root, 'review.md'));
   assert.equal(await phase('review', 2), '按样本验收');
-  assert.match((await f.run(['guide','review'])).stdout, /独立判断/);
+  assert.match((await f.run(['guide','review'])).stdout, /发起方独立验收/);
   assert.match(second, /guide report task 2/);
   assert.equal((await template(2)).stdout, customReport);
   assert.doesNotMatch(second, /专用交付清单/);
   assert.match(next.stdout, /交活报告可能漏填或留空：专用交付清单/);
   assert.doesNotMatch(next.stdout, /交代书可能漏填/);
-  assert.doesNotMatch(second, /开工前先对齐/);
+  assert.doesNotMatch(second, /开工前对齐/);
   assert.equal((await record(1, 'accept', '过期')).code, 1);
   assert.equal((await record(2, 'accept', '实机复核通过')).code, 0);
   assert.match((await f.run(['status','task'])).stdout, /实机复核通过/);
@@ -3605,7 +3607,7 @@ test('guide subcommand prints skill docs on demand and rejects unknown topics', 
   assert.match(main.stdout, /mt-foreman/);
   const brief = await f.run(['guide', 'brief']);
   assert.equal(brief.code, 0, brief.stderr);
-  assert.match(brief.stdout, /每栏必填/);
+  assert.match(brief.stdout, /保留五个栏名/);
   const briefFile = path.join(f.root, 'brief-template.md');
   fs.writeFileSync(briefFile, '## 唯一目标');
   assert.equal((await f.run(['guide','brief'])).stdout, '## 唯一目标');
