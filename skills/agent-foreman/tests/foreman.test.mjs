@@ -37,7 +37,7 @@ async function until(fn) {
 }
 function fixture(t, scenario, defaultRuns = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'foreman-test-'));
-  const runs = defaultRuns ? path.join(root, '.claude', 'agent-foreman', 'runs') : path.join(root, 'runs');
+  const runs = defaultRuns ? path.join(root, '.agent-foreman', 'runs') : path.join(root, 'runs');
   const records = path.join(root, 'fake');
   const env = { ...process.env, FOREMAN_RUN_DIR: runs, CODEX_HOME: path.join(root, 'codex-home'), CODEX_BIN: fake, DSH_BIN: fakeDsh, FOREMAN_POLL_MS: '200',
     FOREMAN_NETTOP: path.join(root, 'missing-nettop'), FAKE_RUNNER: script, FAKE_CODEX_STATE_DIR: records, FAKE_CODEX_SCENARIO: scenario };
@@ -108,7 +108,7 @@ function writeConfig(f, text) {
 }
 
 function writeForemanConfig(f, defaults, version = 1) {
-  const file = path.join(path.dirname(f.runs), 'config.json');
+  const file = path.join(f.env.FOREMAN_RUN_DIR ? path.dirname(f.runs) : path.join(f.root, '.claude/agent-foreman'), 'config.json');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify({ version, defaults }));
   return file;
@@ -287,7 +287,7 @@ test('global config: usage documents config command and the resolved file path',
   assert.ok(result.stderr.includes(`默认值可写在 ${path.join(f.root, 'config.json')}，命令行参数优先`));
 });
 
-test('global config: default HOME places the file beside the default runs directory', async (t) => {
+test('global config: default HOME keeps the existing config independent of task storage', async (t) => {
   const f = fixture(t, 'ok', true);
   const file = writeForemanConfig(f, { askWaitMin: 19 });
   const output = JSON.parse((await f.run(['config'])).stdout);
@@ -671,7 +671,7 @@ test('ok: stdin brief, ordered feed, reply, thread id, and terminal watch', asyn
   assert.equal(result.code, 0, result.stderr);
   assert.match(result.stdout, /▶[\s\S]*📦[\s\S]*--- Codex 回复 ---[\s\S]*假 Codex 回复：任务完成。/);
   assert.doesNotMatch(result.stdout, /进行中/);
-  assert.match(result.stdout, /^\d\d:\d\d:\d\d sol → gpt-6\.1-sol（推理档位 high）\n\d\d:\d\d:\d\d 界面操作子代理 → gpt-5\.6-terra（推理档位 high）\n\d\d:\d\d:\d\d ▶/);
+  assert.match(result.stdout, /^\d\d:\d\d:\d\d ⚠ 交代书可能漏填或留空：.*\n\d\d:\d\d:\d\d sol → gpt-6\.1-sol（推理档位 high）\n\d\d:\d\d:\d\d 界面操作子代理 → gpt-5\.6-terra（推理档位 high）\n\d\d:\d\d:\d\d ▶/);
   assert.equal(f.state().threadId, 'fake-thread-001');
   assert.match(f.calls()[0].prompt, /执行测试任务[\s\S]*运行约定/);
   const replay = await f.run(['watch', 'task']);
@@ -1010,7 +1010,7 @@ test('statusline: dead supervisor, all terminal labels, line cap, and ordering',
 test('statusline: HUD passthrough, recursion guard, failures, corrupt state, and fast empty scan', (t) => {
   const f = statusFixture(t);
   const source = fs.readFileSync(statusline, 'utf8');
-  const { hud, taskLines } = vm.runInNewContext(source.slice(source.indexOf('const RUNS'), source.indexOf('// Status rendering')) + '\n({ hud, taskLines })', {
+  const { hud, taskLines } = vm.runInNewContext(source.slice(source.indexOf('const DEFAULT_RUNS'), source.indexOf('// Status rendering')) + '\n({ hud, taskLines })', {
     fs, path, spawnSync, os: { ...os, homedir: () => f.home },
     process: { env: { FOREMAN_RUN_DIR: f.runs }, kill: process.kill.bind(process) },
   });
@@ -1276,7 +1276,7 @@ test('default runs directory uses temporary HOME for runner and statusline', (t)
   delete env.MATOU_AGENT_STATUS_DIR;
   const result = spawnSync(process.execPath, [script, 'start', 'home-test', '--cd', root], { env, input: 'test', encoding: 'utf8', timeout: 10000 });
   assert.equal(result.status, 0, result.stderr);
-  assert.ok(fs.existsSync(path.join(root, '.claude/agent-foreman/runs/home-test/state.json')));
+  assert.ok(fs.existsSync(path.join(root, '.agent-foreman/runs/home-test/state.json')));
   const line = spawnSync(process.execPath, [statusline], { env, input: '', encoding: 'utf8' });
   assert.match(line.stdout, /home-test/);
 });
@@ -1636,7 +1636,7 @@ function expectedQuestionNotice(f, n, text, defaultRuns = false) {
   const prefix = defaultRuns ? '' : `FOREMAN_RUN_DIR="${f.runs}" `;
   return [
     `❓ task 正在等你回答 #${n}：${Array.from(text.split('\n')[0]).slice(0, 300).join('')}`,
-    `完整问题：${path.join(f.runs, 'task', 'questions', `q-${n}.json`)}`,
+    `完整问题：${path.join(defaultRuns ? f.state().artifactsDir : path.join(f.runs, 'task'), 'questions', `q-${n}.json`)}`,
     `回答：${prefix}node "${script}" answer task ${n} <<'EOF' … EOF；回答后用 Monitor 运行 ${prefix}node "${script}" watch task 继续跟踪`,
   ];
 }
@@ -2683,7 +2683,7 @@ function assertAgyOrchestratorProtocol(prompt, dir) {
   assert.match(prompt, /可以按需要派子代理.*一两步就能做完的活自己做/);
   assert.ok(prompt.includes(`先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你`));
   assert.ok(prompt.includes(`每完成一步向 ${path.join(dir, 'progress.log')} 追加一行「时间 子代理名 步骤 结果」`));
-  assert.match(prompt, /只在工作目录内写文件.*不要用 ask_question.*交回自己做的决定/);
+  assert.match(prompt, /只在工作目录和本任务材料目录内写文件.*不要用 ask_question.*交回自己做的决定/);
   assert.match(prompt, /先对照原始交代里的用户意图.*逐条并入交活报告.*注明来自哪个子代理、取舍和风险/);
 }
 
@@ -2715,7 +2715,7 @@ test('Antigravity: default launch uses fixed Orchestrator without catalog lookup
   assert.doesNotMatch(call.prompt, /派任何子代理|前端 UI 设计的部分|terra|spawn_agent|computer use/);
   assertAgyOrchestratorProtocol(call.prompt, path.join(f.runs, 'task'));
   for (const text of [
-    `工作目录（也就是当前目录）是 ${f.root}，交代里的相对路径都按它算；运行目录 ${path.join(f.runs, 'task')} 只用来写进度、日志和决定清单。`,
+    `工作目录（也就是当前目录）是 ${f.root}，交代里的相对路径都按它算；任务目录 ${path.join(f.runs, 'task')} 用于协作材料。`,
     '提问一律用上面的 ask 命令，不要用 ask_question 工具：这里没有人能在界面上回答它。',
     'ask 命令会一直等到有回答，最长 7 分钟。', '用 command_status 等它结束、拿到输出里的回答后再继续，不要没等到就往下做。',
     ' ask task', ' inbox task', 'progress.log', 'decisions.md',
@@ -3948,4 +3948,51 @@ test('Antigravity: Claude family lookup rejects partial matches and missing effo
   assert.match(result.stderr, /没有可用的 claude-opus-5-5 模型（推理档位 high）/);
   assert.equal(agyModelCalls(f).length, 1);
   assert.equal(fs.existsSync(path.join(f.root, 'fake/calls.jsonl')), false);
+});
+
+test('project materials: Git subdirectory, cross-directory resume, existing name and missing materials', async (t) => {
+  const f = fixture(t, 'ok', true);
+  const project = path.join(f.root, 'project 中文');
+  const work = path.join(project, 'src');
+  fs.mkdirSync(work, { recursive: true });
+  const git = (...args) => {
+    const result = spawnSync('git', args, { cwd: project, env: f.env, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  git('init', '-q');
+  const start = await f.run(['start', 'task', '--cd', work], '任务');
+  assert.equal(start.code, 0, start.stderr);
+  const dir = path.join(fs.realpathSync(project), '.agent-foreman', 'task');
+  assert.equal(f.state().artifactsDir, dir);
+  assert.equal(fs.readFileSync(path.join(dir, 'briefs/run-1.prompt.md'), 'utf8'), '任务');
+  assert.ok(fs.existsSync(path.join(dir, 'logs/turn-1.events.jsonl')));
+  assert.ok(fs.existsSync(path.join(dir, 'reports/turn-1.last.txt')));
+  assert.equal(fs.existsSync(path.join(dir, 'state.json')), false);
+  assert.match((await f.run(['status'])).stdout, /task\tcompleted/);
+  assert.equal((await f.run(f.start(), '重复')).code, 1);
+  assert.equal((await f.run(['review', 'task', '1', 'rework'], '补验证')).code, 0);
+  assert.ok(fs.existsSync(path.join(dir, 'reviews/turn-1.json')));
+  const resume = await f.run(['resume', 'task'], '继续');
+  assert.equal(resume.code, 0, resume.stderr);
+  assert.match(f.calls()[1].prompt, /补验证/);
+  assert.equal(git('status', '--porcelain'), '');
+  assert.equal(fs.existsSync(path.join(project, '.gitignore')), false);
+  assert.equal(fs.readFileSync(path.join(project, '.git/info/exclude'), 'utf8').split('/.agent-foreman/').length, 2);
+  fs.renameSync(dir, dir + '-moved');
+  assert.match((await f.run(['send', 'task'], '继续')).stderr, /找不到原任务材料/);
+  assert.equal(fs.existsSync(dir), false);
+});
+
+test('default lookup keeps legacy tasks resumable in place and protects their names', async (t) => {
+  const f = fixture(t, 'ok', true);
+  const legacy = path.join(f.root, '.claude/agent-foreman/runs');
+  f.env.FOREMAN_RUN_DIR = legacy;
+  assert.equal((await f.run(f.start(), '原始任务')).code, 0);
+  delete f.env.FOREMAN_RUN_DIR;
+  assert.equal((await f.run(f.start(), '重名')).code, 1);
+  assert.equal((await f.run(['send', 'task'], '继续旧任务')).code, 0);
+  assert.ok(fs.existsSync(path.join(legacy, 'task/turn-2.last.txt')));
+  assert.equal(fs.existsSync(path.join(f.runs, 'task')), false);
+  assert.equal(fs.existsSync(path.join(f.root, '.agent-foreman/task')), false);
 });

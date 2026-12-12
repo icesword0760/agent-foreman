@@ -102,7 +102,7 @@ cp -R agent-foreman/skills/agent-foreman ~/.claude/skills/
 | `guide report <任务名> <轮次>` | 将 report 换成 kickoff、review 或保留 report，取回本轮沟通规则、验收规则或报告模板 |
 | `models` | 查看模型别名当前解析到的具体型号 |
 
-运行记录保存在 `~/.claude/agent-foreman/runs/<task>/`：交代书、全部事件、提问和回答、决定记录，以及每轮最终回复。完整选项、事件符号和退出码见 [`reference.md`](skills/agent-foreman/reference.md)。
+新任务的交代书、问答、草稿、原型、证据和交活报告放在项目根目录 `.agent-foreman/<任务名>/`，通过 Git 本地规则忽略。只有正式交付物进入项目版本库。任务索引在 `~/.agent-foreman/runs/`，旧任务留在原处。用 `status` 找任务，再用 `status <任务名>` 查看材料路径。完整选项、事件符号和退出码见 [`reference.md`](skills/agent-foreman/reference.md)。
 
 ## 安全：务必先读
 

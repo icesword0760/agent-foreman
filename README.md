@@ -102,7 +102,7 @@ Commands in `skills/agent-foreman/scripts/foreman.mjs` (or `mt-foreman` inside M
 | `guide report <task> <round>` | Retrieve that round’s report template. Use kickoff or review in place of report for the corresponding rules |
 | `models` | Show how model keywords currently resolve |
 
-Run records live in `~/.claude/agent-foreman/runs/<task>/`: briefs, full event logs, Q&amp;A, decision logs, and final replies. See [`reference.md`](skills/agent-foreman/reference.md) for all flags, event symbols, and exit codes.
+New tasks keep briefs, questions, drafts, mockups, evidence and reports in `.agent-foreman/<task>/` at the project root. Local Git exclusions keep these materials out of commits. Only final deliverables belong in version control. The task index lives in `~/.agent-foreman/runs/`. Older tasks stay in place. Use `status` to list tasks and `status <task>` to locate their materials. See [`reference.md`](skills/agent-foreman/reference.md) for all flags, event symbols, and exit codes.
 
 ## Safety: Read This
 

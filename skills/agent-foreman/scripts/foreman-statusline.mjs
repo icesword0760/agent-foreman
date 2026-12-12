@@ -4,7 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-const RUNS = path.resolve(process.env.FOREMAN_RUN_DIR || path.join(os.homedir(), '.claude', 'agent-foreman', 'runs'));
+const DEFAULT_RUNS = path.join(os.homedir(), '.agent-foreman', 'runs');
+const RUNS = path.resolve(process.env.FOREMAN_RUN_DIR || DEFAULT_RUNS);
+const LEGACY_RUNS = RUNS === DEFAULT_RUNS ? path.join(os.homedir(), '.claude', 'agent-foreman', 'runs') : null;
+const roots = LEGACY_RUNS ? [RUNS, LEGACY_RUNS] : [RUNS];
 const color = (code, text) => `\x1b[${code}m${text}\x1b[0m`;
 const oneLine = (text) => String(text ?? '').split(/\r?\n/)[0];
 const terminal = (state) => ['completed', 'failed', 'timeout', 'stopped'].includes(state.status);
@@ -58,10 +61,10 @@ function truncateName(text, columns) {
 function taskLines(limit = 4, panel = false) {
   const now = Date.now();
   const tasks = [];
-  for (const entry of fs.readdirSync(RUNS, { withFileTypes: true })) {
+  for (const root of roots) for (const entry of fs.existsSync(root) ? fs.readdirSync(root, { withFileTypes: true }) : []) {
     if (!entry.isDirectory()) continue;
     try {
-      const state = JSON.parse(fs.readFileSync(path.join(RUNS, entry.name, 'state.json'), 'utf8'));
+      const state = JSON.parse(fs.readFileSync(path.join(root, entry.name, 'state.json'), 'utf8'));
       if (!state || typeof state !== 'object') continue;
       const done = terminal(state);
       // The supervisor is the watchdog: if it died, a still-running Codex is unsupervised and must be flagged.
@@ -75,7 +78,7 @@ function taskLines(limit = 4, panel = false) {
       let verdict;
       if (state.status === 'completed' && Number.isSafeInteger(lastTurn?.n)) {
         try {
-          const review = JSON.parse(fs.readFileSync(path.join(RUNS, entry.name, 'reviews', `turn-${lastTurn.n}.json`), 'utf8'));
+          const review = JSON.parse(fs.readFileSync(path.join(state.artifactsDir || path.join(root, entry.name), 'reviews', `turn-${lastTurn.n}.json`), 'utf8'));
           if (review.round === lastTurn.n) verdict = review.verdict;
         } catch { /* No review yet. */ }
       }

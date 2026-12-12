@@ -8,9 +8,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SCRIPT = fileURLToPath(import.meta.url);
-const RUNS = path.resolve(process.env.FOREMAN_RUN_DIR || path.join(os.homedir(), '.claude', 'agent-foreman', 'runs'));
+const DEFAULT_RUNS = path.join(os.homedir(), '.agent-foreman', 'runs');
+const RUNS = path.resolve(process.env.FOREMAN_RUN_DIR || DEFAULT_RUNS);
+const LEGACY_RUNS = RUNS === DEFAULT_RUNS ? path.join(os.homedir(), '.claude', 'agent-foreman', 'runs') : null;
+const roots = LEGACY_RUNS ? [RUNS, LEGACY_RUNS] : [RUNS];
 const SKILL_DIR = path.resolve(path.dirname(SCRIPT), '..');
-const CONFIG = path.join(path.dirname(RUNS), 'config.json');
+const CONFIG = path.join(path.dirname(LEGACY_RUNS || RUNS), 'config.json');
 const CODEX_BIN = process.env.CODEX_BIN || 'codex';
 const DSH_BIN = process.env.DSH_BIN || 'dsh';
 const AGY_BIN = process.env.AGY_BIN || 'agy';
@@ -181,7 +184,7 @@ const usage = `Usage:
   mt-foreman send   商城-购物车-01 [--message <file>] [options] (resume is an alias)
   mt-foreman review 商城-购物车-01 <round> accept|rework|decision [--message <file>]
   mt-foreman watch  商城-购物车-01
-  mt-foreman status 商城-购物车-01
+  mt-foreman status [商城-购物车-01]
   mt-foreman stop   商城-购物车-01
   mt-foreman ask    商城-购物车-01 [--no-wait] [--wait-min N] (执行者; question from stdin)
   mt-foreman inbox  商城-购物车-01 (执行者)
@@ -195,7 +198,7 @@ Exit code 7: Codex 正在等回答。
 Exit code 8: 跟踪到期，任务继续运行。
 Options:
   默认值可写在 ${CONFIG}，命令行参数优先。
-  FOREMAN_RUN_DIR overrides ~/.claude/agent-foreman/runs for all commands.
+  FOREMAN_RUN_DIR selects a custom, self-contained run directory.
   --transcript <file> (start only, optional original conversation)
   --agent codex|dsh|agy (codex; start). DSH_BIN / AGY_BIN override dsh / agy from PATH.
   agy defaults: --model gemini-pro-orchestrator (fixed; no effort levels).
@@ -290,7 +293,62 @@ function parseArgs(argv) {
   return { cmd, task, opts };
 }
 
-const runDir = (task) => path.join(RUNS, task);
+// Each invocation targets one task. Resolve it once, before dispatching any command.
+let selectedRoot = RUNS;
+let artifactsDir;
+const runDir = (task) => path.join(selectedRoot, task);
+const artifactFolder = (task, kind) => artifactsDir ? path.join(artifactsDir, kind) : runDir(task);
+function selectTask(task) {
+  if (LEGACY_RUNS && fs.existsSync(path.join(LEGACY_RUNS, task, 'state.json'))) {
+    if (fs.existsSync(statePath(task))) throw new Error(`新旧目录中都有任务 ${task}，请用 FOREMAN_RUN_DIR 指定目录`);
+    selectedRoot = LEGACY_RUNS;
+  }
+  artifactsDir = readJSON(statePath(task))?.artifactsDir;
+}
+
+function ignoreMaterials(root) {
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (git('ls-files', '--', '.agent-foreman')) throw new Error('.agent-foreman 已被 Git 跟踪，未写入协作材料');
+  try { git('check-ignore', '-q', '--', '.agent-foreman/'); return; }
+  catch (err) { if (err.status !== 1) throw err; }
+  const exclude = path.resolve(root, git('rev-parse', '--git-path', 'info/exclude').trimEnd());
+  if (fs.lstatSync(exclude, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('Git 本地忽略文件是符号链接');
+  fs.mkdirSync(path.dirname(exclude), { recursive: true });
+  fs.appendFileSync(exclude, '\n/.agent-foreman/\n');
+  git('check-ignore', '-q', '--', '.agent-foreman/');
+}
+
+function prepareMaterials(state, start) {
+  const { task, options } = state;
+  if (start && RUNS === DEFAULT_RUNS) {
+    if (!options.gitRoot) {
+      for (let dir = options.cd; dir !== path.dirname(dir); dir = path.dirname(dir)) {
+        if (fs.existsSync(path.join(dir, '.git'))) throw new Error('检测到 Git 仓库但无法确定根目录，未写入协作材料');
+      }
+    }
+    state.artifactsDir = path.join(options.gitRoot || options.cd, '.agent-foreman', task);
+  }
+  artifactsDir = state.artifactsDir;
+  if (!artifactsDir) return fs.mkdirSync(path.join(runDir(task), 'logs'), { recursive: true });
+  const parent = path.dirname(artifactsDir);
+  for (const dir of [parent, artifactsDir]) {
+    if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`协作目录不能是符号链接：${dir}`);
+  }
+  if (!start && !fs.statSync(artifactsDir, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error(`找不到原任务材料，请先恢复目录：${artifactsDir}`);
+  }
+  if (options.gitRoot) ignoreMaterials(options.gitRoot);
+  if (start) {
+    fs.mkdirSync(parent, { recursive: true });
+    fs.mkdirSync(artifactsDir);
+  }
+  for (const kind of ['briefs', 'logs', 'reports']) {
+    const dir = artifactFolder(task, kind);
+    if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`协作目录不能是符号链接：${dir}`);
+    fs.mkdirSync(dir, { recursive: true });
+  }
+}
+
 const statePath = (task) => path.join(runDir(task), 'state.json');
 const loadState = (task) => JSON.parse(fs.readFileSync(statePath(task), 'utf8'));
 const now = () => new Date().toISOString();
@@ -630,7 +688,7 @@ function blockingQuestion(state) {
     && Date.now() - Date.parse(q.createdAt) < q.waitMin * 60_000);
 }
 const shellTask = (task) => /^[\p{L}\p{N}._-]+$/u.test(task) ? task : `'${task}'`;
-const runDirPrefix = () => RUNS === path.resolve(os.homedir(), '.claude', 'agent-foreman', 'runs') ? '' : `FOREMAN_RUN_DIR="${RUNS}" `;
+const runDirPrefix = () => RUNS === DEFAULT_RUNS ? '' : `FOREMAN_RUN_DIR="${RUNS}" `;
 const watchCommand = (task) => `${runDirPrefix()}node "${SCRIPT}" watch ${shellTask(task)}`;
 function questionNotice(state, question) {
   const command = `${runDirPrefix()}node "${SCRIPT}"`;
@@ -728,7 +786,7 @@ function peerDispatchInstructions(state, peers) {
     const task = `${taskName.slice(0, 40 - suffix.length - hash.length).join('')}${hash}${suffix}`;
     return `
 遇到 ${peer.name} 职责范围内的部分（${peer.role || '按默认职责执行。'}），交给 ${peer.name} 子代理。用下面的命令派活（命令超时设为 10 分钟，退出码 7 表示它正在提问，退出码 8 时按提示继续跟踪）：
-  FOREMAN_RUN_DIR="${RUNS}" node "${SCRIPT}" start ${shellTask(task)} --agent ${peer.id} --cd <工作目录> <<'EOF'
+  ${runDirPrefix()}node "${SCRIPT}" start ${shellTask(task)} --agent ${peer.id} --cd <工作目录> <<'EOF'
   交代：用户的目标、已定的决定、允许修改的文件、验收标准和交回内容。
   EOF
 多次转派时递增序号。待子任务交回后核对结果，再整合改动。`;
@@ -738,7 +796,7 @@ function peerDispatchInstructions(state, peers) {
 function dispatchDocument(name) {
   const roles = process.env.MATOU_FOREMAN_ROLES_FILE;
   const dir = roles && path.basename(roles) === 'dispatch-roles.json' ? path.dirname(roles) : null;
-  const file = dir ? path.join(dir, 'dispatch-' + name) : path.join(path.dirname(RUNS), name);
+  const file = dir ? path.join(dir, 'dispatch-' + name) : path.join(path.dirname(LEGACY_RUNS || RUNS), name);
   try {
     const text = fs.readFileSync(file, 'utf8');
     if (!text.trim()) throw new Error(`派活文档为空：${file}`);
@@ -757,7 +815,7 @@ function protocolFooter(state, review) {
     feed(state, `协作手册已更新，本轮起使用以下全文：\n${rules}`);
   state.handbookRevision = revision;
   const transcript = state.ownerSession?.transcriptPath || state.transcriptPath;
-  const dir = runDir(state.task);
+  const dir = state.artifactsDir || runDir(state.task);
   const progress = path.join(dir, 'progress.log');
   const isAgyOrchestrator = state.agent === 'agy' && /orchestrator/i.test(state.options.model ?? '');
   const askWaitMin = state.options.askWaitMin ?? DEFAULTS.askWaitMin;
@@ -780,30 +838,31 @@ ${rules}
 ${review ? `- 上轮验收反馈（${reviewLabels[review.verdict]}）：${review.text}\n` : ''}${transcript ? `- 发起会话原始记录：${transcript}。按需核对用户原话，无须通读，已否决的想法不算结论。\n` : ''}- 付费、对外发送、发布、删除数据或不可逆操作须先得到用户授权。
 - ${dispatchRule}
 - 需要的工具（如某个 MCP 服务）一开始没出现时，先等 30 秒再查一次，仍然没有才算没有；不要一看不到就下结论或改用别的办法。
-- 只在工作目录 ${state.options.cd} 内写文件${state.options.addDirs.length ? `（另允许：${state.options.addDirs.join('、')}）` : ''}；不要修改其他位置，不要执行 git push；只有交代书明确要求时才 git commit，并且只提交到交代书指定的分支。
+- 只在工作目录 ${state.options.cd}${state.options.addDirs.length ? `（另允许：${state.options.addDirs.join('、')}）` : ''}和本任务材料目录内写文件；不要执行 git push；只有交代书明确要求时才 git commit，并且只提交到交代书指定的分支。
+- 协作材料放在 ${dir} 下，按需建目录。内部子代理共用本任务目录，转派的独立任务用自己的目录。要点放 notes/，草稿放 drafts/，原型放 mockups/，验证证据放 evidence/，临时文件放 temp/。除非用户另有指定，只有正式交付物才进入项目版本库。
 - 提问：遇到必须先确认才能继续的问题，运行下面的命令（把命令超时设为 ${askWaitMin + 5} 分钟，即 ${(askWaitMin + 5) * 60_000} 毫秒）：
-  FOREMAN_RUN_DIR="${RUNS}" node "${SCRIPT}" ask ${shellTask(state.task)} <<'EOF'
+  ${runDirPrefix()}node "${SCRIPT}" ask ${shellTask(state.task)} <<'EOF'
   问题：写清背景、可选做法，以及你倾向哪一种、为什么
   EOF
   它会等待回答，最长 ${askWaitMin} 分钟。收到答复后按协作手册核对；等不到回答时按命令打印的说明处理。
 - 不影响继续工作的问题，在同一命令后加 --no-wait，写明你先按哪种做法进行，然后继续工作。
-- 每完成一个步骤，运行 FOREMAN_RUN_DIR="${RUNS}" node "${SCRIPT}" inbox ${shellTask(state.task)}，查看有没有新的回答或留言，结合目标核对。
+- 每完成一个步骤，运行 ${runDirPrefix()}node "${SCRIPT}" inbox ${shellTask(state.task)}，查看有没有新的回答或留言，结合目标核对。
 - 进度：每完成一个步骤，向 ${progress} 追加一行「时间 步骤 结果」。
 - 长命令（安装、渲染、录屏等超过 1 分钟的命令）把输出 tee 到 ${path.join(dir, 'logs')}/ 下的日志文件，例如 \`cmd 2>&1 | tee ${path.join(dir, 'logs')}/render.log\`。
 - 自己做的取舍随时追加到 ${path.join(dir, 'decisions.md')}，每条写清决定和理由。
 - 到达交代中写明的关卡时停下。交活前运行 ${runDirPrefix()}node "${SCRIPT}" guide report ${shellTask(state.task)} ${state.turns.length + 1} 读取本轮交活报告模板，只用于发给主会话的报告。每栏必填，没有就写「无」，不得删栏或留空。未验证的事项须说明原因及影响。${peers.length || !['dsh', 'agy'].includes(state.agent) ? `
 - 通过 Foreman 转派前先运行 ${runDirPrefix()}node "${SCRIPT}" guide brief 逐栏写交代书，每栏必填，没有就写「无」。
-- 派任何子代理（${peers.length ? 'Foreman 子任务或允许的内部子代理' : 'DSH 子任务、spawn_agent 子代理'}）时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分：写清原因、方案（改哪些地方、用什么做法）和已定的决定，具体怎么写由它定，只有你已确切知道做法时才写到步骤；方案要先调研才定得下来的，先让它只交调研结果和方案建议，你定了再让它做；要求它交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；把它做的决定逐条并入交活报告，注明来自哪个子代理、取舍和风险。` : ''}${peerDispatchInstructions(state, peers)}${legacyDsh ? `
+- 派任何子代理（${peers.length ? 'Foreman 子任务或允许的内部子代理' : 'DSH 子任务、spawn_agent 子代理'}）时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${artifactFolder(state.task, 'briefs')}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分：写清原因、方案（改哪些地方、用什么做法）和已定的决定，具体怎么写由它定，只有你已确切知道做法时才写到步骤；方案要先调研才定得下来的，先让它只交调研结果和方案建议，你定了再让它做；要求它交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；把它做的决定逐条并入交活报告，注明来自哪个子代理、取舍和风险。` : ''}${peerDispatchInstructions(state, peers)}${legacyDsh ? `
 前端 UI 设计的部分（页面和组件的视觉设计、布局、样式、交互外观，以及把它们实现成前端界面代码）交给 DSH 子代理：运行下面的命令派活（命令超时设为 10 分钟；它跟踪满 29 分钟会以退出码 8 交回，按最后一行的命令继续跟踪；退出码 7 表示它在提问，按提示回答后继续跟踪）：
-  FOREMAN_RUN_DIR="${RUNS}" node "${SCRIPT}" start ${shellTask(state.task)}-界面-01 --agent dsh --cd <工作目录> <<'EOF'
+  ${runDirPrefix()}node "${SCRIPT}" start ${shellTask(state.task)}-界面-01 --agent dsh --cd <工作目录> <<'EOF'
   交代：用户要什么、已定的设计决定（配色、字号、间距、文案原文等）、要改哪些文件、不能碰什么、做完交回什么（截图或样稿路径）
   EOF
 多次派活把序号 01 递增。它在改的文件，你等它交回后再动。交回后你检查结果、整合进其余代码；其余工作（逻辑、数据、后端、测试、构建）你自己做。` : ''}${state.agent !== 'agy' && state.options.terraModel ? `
 操作电脑界面的部分（computer use：点按软件界面、操作桌面应用，包括 Blender 建模）不要自己做，交给 terra 子代理：用 spawn_agent 派子代理完成，参数 model="${state.options.terraModel}"、reasoning_effort="${state.options.effort}"、fork_turns="none"（必须是 none，否则模型设置不生效）。在任务说明里写清它需要的全部上下文、要操作什么、做完交回什么；它做完后由你检查结果再继续。其余工作（写代码、跑命令、读写文件、生成）你自己做。` : ''}${state.agent === 'agy' ? `
-- 工作目录（也就是当前目录）是 ${state.options.cd}，交代里的相对路径都按它算；运行目录 ${dir} 只用来写进度、日志和决定清单。
+- 工作目录（也就是当前目录）是 ${state.options.cd}，交代里的相对路径都按它算；任务目录 ${dir} 用于协作材料。
 - 提问一律用上面的 ask 命令，不要用 ask_question 工具：这里没有人能在界面上回答它。
 - ask 命令会一直等到有回答，最长 ${askWaitMin} 分钟。它如果被转到后台运行，用 command_status 等它结束、拿到输出里的回答后再继续，不要没等到就往下做。
-${isAgyOrchestrator ? `- 可以按需要派子代理（define_subagent、invoke_subagent 等）并行做，一两步就能做完的活自己做。派子代理时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分和要交回的东西；要求它每完成一步向 ${progress} 追加一行「时间 子代理名 步骤 结果」，只在工作目录内写文件，遇到要确认的问题交回给你、不要用 ask_question，并交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；把它做的决定逐条并入交活报告，注明来自哪个子代理、取舍和风险。` : peers.length
+${isAgyOrchestrator ? `- 可以按需要派子代理（define_subagent、invoke_subagent 等）并行做，一两步就能做完的活自己做。派子代理时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${artifactFolder(state.task, 'briefs')}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分和要交回的东西；要求它每完成一步向 ${progress} 追加一行「时间 子代理名 步骤 结果」，只在工作目录和本任务材料目录内写文件，遇到要确认的问题交回给你、不要用 ask_question，并交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；把它做的决定逐条并入交活报告，注明来自哪个子代理、取舍和风险。` : peers.length
     ? '- Antigravity 的内部子代理（browser_subagent、invoke_subagent、define_subagent 等）禁用。外部协作使用上面的 Foreman 命令。'
     : '- 不要派生子代理（browser_subagent、invoke_subagent、define_subagent 等），全部自己做。'}` : ''}`;
 
@@ -977,6 +1036,7 @@ function buildArgs(state, lastFile, resume) {
   ];
   if (o.network) args.push('-c', 'sandbox_workspace_write.network_access=true');
   if (o.noProjectDoc) args.push('-c', 'project_doc_max_bytes=0');
+  if (state.artifactsDir) args.push('--add-dir', physicalPath(state.artifactsDir));
   for (const d of o.addDirs) args.push('--add-dir', d);
   return resume ? [...args, 'resume', state.threadId, '-'] : [...args, '-'];
 }
@@ -996,6 +1056,7 @@ function buildDshArgs(state, resume) {
   // Launcher flags must precede the first headless flag: the rest is passed through.
   const args = ['--profile', 'headless', '--patch', dshPatchPath(state), '--json', '--approval-policy', 'never',
     '--permission-mode', state.options.fullAccess ? 'danger-full-access' : 'workspace-write', '--add-dir', runDir(state.task)];
+  if (state.artifactsDir) args.push('--add-dir', physicalPath(state.artifactsDir));
   for (const d of state.options.addDirs) args.push('--add-dir', d);
   if (resume) args.push('--session-id', state.threadId);
   return [...args, '-'];
@@ -1038,6 +1099,7 @@ async function configureAgy(state, request, resolveSeries = false) {
 function buildAgyArgs(state, prompt, resume) {
   const args = ['-p', prompt, '--model', state.options.model, '--output-format', 'stream-json',
     '--dangerously-skip-permissions', '--add-dir', runDir(state.task)];
+  if (state.artifactsDir) args.push('--add-dir', physicalPath(state.artifactsDir));
   for (const d of state.options.addDirs) args.push('--add-dir', d);
   if (!state.options.fullAccess) args.push('--sandbox');
   if (resume) args.push('--conversation', state.threadId);
@@ -1045,13 +1107,16 @@ function buildAgyArgs(state, prompt, resume) {
 }
 
 function newestMtime(state) {
-  const dir = runDir(state.task);
+  const dir = state.artifactsDir || runDir(state.task);
   let newest = 0;
   for (const p of [path.join(dir, 'progress.log'), path.join(dir, 'logs')]) {
     try {
       const st = fs.statSync(p);
       newest = Math.max(newest, st.mtimeMs);
-      if (st.isDirectory()) for (const f of fs.readdirSync(p)) newest = Math.max(newest, fs.statSync(path.join(p, f)).mtimeMs);
+      if (st.isDirectory()) for (const f of fs.readdirSync(p)) {
+        if (/^turn-\d+\.(events\.jsonl|stderr\.log)$/.test(f)) continue;
+        newest = Math.max(newest, fs.statSync(path.join(p, f)).mtimeMs);
+      }
     } catch { /* not created yet */ }
   }
   return newest;
@@ -1132,10 +1197,10 @@ function runTurn(state, prompt, review) {
   const n = state.turns.length + 1;
   const dir = runDir(state.task);
   const files = {
-    prompt: path.join(dir, `turn-${n}.prompt.md`),
-    events: path.join(dir, `turn-${n}.events.jsonl`),
-    stderr: path.join(dir, `turn-${n}.stderr.log`),
-    last: path.join(dir, `turn-${n}.last.txt`),
+    prompt: path.join(artifactFolder(state.task, 'briefs'), `turn-${n}.prompt.md`),
+    events: path.join(artifactFolder(state.task, 'logs'), `turn-${n}.events.jsonl`),
+    stderr: path.join(artifactFolder(state.task, 'logs'), `turn-${n}.stderr.log`),
+    last: path.join(artifactFolder(state.task, 'reports'), `turn-${n}.last.txt`),
   };
   for (const topic of ['kickoff', 'report', 'review']) {
     fs.writeFileSync(path.join(dir, `turn-${n}.${topic}.md`), dispatchDocument(topic === 'report' ? 'report-template.md' : topic + '.md'));
@@ -1467,7 +1532,11 @@ async function finish(state, status, code, error) {
 // read/answer-N.json and read/note-N.json: delivery receipts shared by ask and inbox.
 // .mailbox-lock/ serializes allocation, answers and delivery; owner.json permits dead-owner recovery.
 // Only the supervisor reads these into state.mailboxSeen and publishes state/feed events.
-const mailPath = (task, kind, name) => path.join(runDir(task), kind, `${name}.json`);
+function mailDir(task, kind) {
+  const shared = ['questions', 'answers', 'notes', 'reviews'].includes(kind);
+  return path.join(shared && artifactsDir ? artifactsDir : runDir(task), kind);
+}
+const mailPath = (task, kind, name) => path.join(mailDir(task, kind), `${name}.json`);
 function atomicJSON(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
@@ -1476,8 +1545,8 @@ function atomicJSON(file, value) {
 }
 function readJSON(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } }
 function mailFiles(task, kind) {
-  const dir = path.join(runDir(task), kind);
-  try { return fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map((f) => path.join(dir, f)); }
+  const dir = mailDir(task, kind);
+  try { return fs.readdirSync(dir).filter((f) => kind === 'notes' ? /^n-\d+\.json$/.test(f) : f.endsWith('.json')).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map((f) => path.join(dir, f)); }
   catch { return []; }
 }
 async function mailLock(task, fn) {
@@ -1717,10 +1786,24 @@ async function main() {
     process.stdout.write(content);
     return 0;
   }
+  if (cmd === 'status' && task == null) {
+    const rows = [];
+    for (const root of roots) {
+      if (!fs.existsSync(root)) continue;
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const state = readJSON(path.join(root, entry.name, 'state.json'));
+        if (state) rows.push([entry.name, state.status, state.agent || 'codex'].join('\t'));
+      }
+    }
+    console.log(rows.sort().join('\n') || '暂无任务');
+    return 0;
+  }
   if (!['guideForTurn', 'review', 'start', 'send', 'resume', 'watch', 'status', 'stop', 'ask', 'answer', 'note', 'inbox', '_supervise', '_detach'].includes(cmd) || task == null) throw new Error(usage);
   if (!task || task.startsWith('.') || /[\s\p{White_Space}'"`/\\\0]/u.test(task) || Array.from(task).length > 40) {
     throw new Error('任务名不能包含空格、引号或斜杠，最长 40 个字');
   }
+  selectTask(task);
   if (cmd === 'guideForTurn') {
     process.stdout.write(fs.readFileSync(path.join(runDir(task), `turn-${opts.round}.${opts.topic}.md`), 'utf8'));
     return 0;
@@ -1752,7 +1835,7 @@ async function main() {
     const last = s.turns.at(-1);
     let lastMsg = '';
     try { lastMsg = fs.readFileSync(last.files.last, 'utf8').slice(0, 2000); } catch { /* none yet */ }
-    console.log(JSON.stringify({ task, agent: s.agent || 'codex', model: s.options.model, effort: displayEffort(s), status: s.status, review: s.status === 'completed' ? readReview(task, last?.n) ?? { verdict: 'pending' } : undefined, alive: pidAlive(s.pid), idleSeconds: idle, threadId: s.threadId, turns: s.turns.map((t) => ({ n: t.n, result: t.result ?? 'running', error: t.error })), error: s.error }, null, 2));
+    console.log(JSON.stringify({ task, workDir: s.options.cd, artifactsDir: s.artifactsDir || runDir(task), agent: s.agent || 'codex', model: s.options.model, effort: displayEffort(s), status: s.status, review: s.status === 'completed' ? readReview(task, last?.n) ?? { verdict: 'pending' } : undefined, alive: pidAlive(s.pid), idleSeconds: idle, threadId: s.threadId, turns: s.turns.map((t) => ({ n: t.n, result: t.result ?? 'running', error: t.error })), error: s.error }, null, 2));
     if (lastMsg) console.log(`\n--- last message ---\n${lastMsg}`);
     return 0;
   }
@@ -1836,7 +1919,7 @@ async function main() {
   else delete state.options.subDispatchPeers;
   const agentStatusDir = process.env.MATOU_AGENT_STATUS_DIR;
   if (agentStatusDir && path.isAbsolute(agentStatusDir)) state.options.agentStatusDir = agentStatusDir;
-  fs.mkdirSync(path.join(runDir(task), 'logs'), { recursive: true });
+  fs.mkdirSync(runDir(task), { recursive: true });
   const offset = feedSize(task);
   if (cmd === 'start') {
     let template;
@@ -1892,9 +1975,12 @@ async function main() {
   state.activity = '启动中';
   state.status = 'new';
   state.supervisorPid = null;
-  state.pendingPrompt = path.join(runDir(task), `run-${state.turns.length + 1}.prompt.md`);
+  prepareMaterials(state, cmd === 'start');
+  state.pendingPrompt = path.join(artifactFolder(task, 'briefs'), `run-${state.turns.length + 1}.prompt.md`);
   fs.writeFileSync(state.pendingPrompt, prompt);
-  saveState(state);
+  // A concurrent start from another project must never replace an existing task.
+  if (cmd === 'start') fs.writeFileSync(statePath(task), JSON.stringify(state, null, 2), { flag: 'wx' });
+  else saveState(state);
   try {
     await launchSupervisor(task);
   } catch (err) {
