@@ -1139,7 +1139,7 @@ test('Matou: running metadata, quiet warning, completion and atomic cleanup', as
   assert.equal(a.version, 1);
   assert.equal(a.pid, f.state().supervisorPid);
   assert.ok(Number.isInteger(a.pid) && a.pid > 0);
-  assert.equal(a.label, 'Codex：task（gpt-6.1-sol · 高档推理）');
+  assert.equal(a.label, 'Codex：task（gpt-6.1-sol · 高档推理 · 普通）');
   assert.equal(a.state, 'running');
   assert.equal(a.startedAt, f.state().runStartedAt);
   assert.equal(new Date(a.updatedAt).toISOString(), a.updatedAt);
@@ -1193,7 +1193,7 @@ test('Matou: hash Unicode task id; send updates directory and resume retains it'
   assert.equal((await f.run(args, 'start')).code, 0);
   const id = 'codex-' + createHash('sha1').update(task, 'utf8').digest('hex').slice(0, 12);
   assert.deepEqual(fs.readdirSync(f.dir), [id + '.json']);
-  assert.equal(f.agent(id).label, `Codex：${task}（gpt-6.1-sol · 高档推理）`);
+  assert.equal(f.agent(id).label, `Codex：${task}（gpt-6.1-sol · 高档推理 · 普通）`);
   await until(() => !alive(f.state(task).supervisorPid));
   const nextDir = path.join(f.root, 'next-agents');
   fs.mkdirSync(nextDir);
@@ -1440,6 +1440,15 @@ test('review separates delivery from acceptance and sends feedback to the next r
   assert.doesNotMatch(first, /do not inline this private text/);
   assert.match(first, /开工前先对齐/);
   assert.match(first, /请升级给用户/);
+  const template = (n) => f.run(['guide', 'report', 'task', String(n)]);
+  assert.match(first, /guide report task 1/);
+  assert.doesNotMatch(first, /四、验证缺口/);
+  const customReport = '## 专用交付清单';
+  fs.writeFileSync(path.join(f.root, 'report-template.md'), customReport);
+  assert.match((await template(1)).stdout, /四、验证缺口/);
+  assert.equal((await f.run(['guide','report'])).stdout, customReport);
+  assert.equal((await f.run(['guide','report','../bad','1'])).code, 1);
+  assert.match((await f.run(['guide','review'])).stdout, /独立判断/);
   const record = (round, action, text) => f.run(['review', 'task', String(round), action], text);
   assert.equal((await record(1, 'decision', '用户需要确认范围')).code, 0);
   assert.match((await f.run(['watch', 'task'])).stdout, /待用户决策/);
@@ -1454,6 +1463,9 @@ test('review separates delivery from acceptance and sends feedback to the next r
   const second = f.calls()[1].prompt;
   assert.ok(second.includes(custom) && second.includes(transcript));
   assert.match(second, /缺少真机验证/);
+  assert.match(second, /guide report task 2/);
+  assert.equal((await template(2)).stdout, customReport);
+  assert.doesNotMatch(second, /专用交付清单/);
   assert.doesNotMatch(second, /开工前先对齐/);
   assert.equal((await record(1, 'accept', '过期')).code, 1);
   assert.equal((await record(2, 'accept', '实机复核通过')).code, 0);
@@ -1741,7 +1753,7 @@ test('Unicode task completes the protocol ask/answer/inbox flow with original na
   assert.equal(data.task, task);
   assert.equal(data.status, 'completed');
   const id = 'codex-' + createHash('sha1').update(task).digest('hex').slice(0, 12);
-  assert.equal(f.agent(id).label, `Codex：${task}（gpt-6.1-sol · 高档推理）`);
+  assert.equal(f.agent(id).label, `Codex：${task}（gpt-6.1-sol · 高档推理 · 普通）`);
   assert.equal(f.agent(id).state, 'completed');
 });
 
@@ -1753,7 +1765,7 @@ test('Matou preserves ASCII IDs and gives different Unicode tasks distinct SHA1 
     args[1] = task;
     assert.equal((await f.run(args, 'test')).code, 0);
     const id = 'codex-' + (task === tasks[2] ? task : createHash('sha1').update(task).digest('hex').slice(0, 12));
-    assert.equal(f.agent(id).label, `Codex：${task}（gpt-6.1-sol · 高档推理）`);
+    assert.equal(f.agent(id).label, `Codex：${task}（gpt-6.1-sol · 高档推理 · 普通）`);
   }
   assert.equal(fs.readdirSync(f.dir).length, 3);
 });
@@ -1939,18 +1951,18 @@ test('Matou: label translates efforts and service tier, omits unresolved model a
   });
   const state = { task: 'task', status: 'new', options: { agentStatusDir: '/agents', model: 'best', effort: 'medium' } };
   write(state);
-  assert.equal(payload.label, 'Codex：task（中档推理）');
+  assert.equal(payload.label, 'Codex：task（中档推理 · 普通）');
   state.options.model = 'gpt-6-astra';
   write(state);
   assert.equal(writes, 2);
-  assert.equal(payload.label, 'Codex：task（gpt-6-astra · 中档推理）');
+  assert.equal(payload.label, 'Codex：task（gpt-6-astra · 中档推理 · 普通）');
   for (const [effort, expected] of [['minimal', '最低档'], ['low', '低档'], ['medium', '中档'], ['high', '高档'], ['xhigh', '超高档'], ['ultra', 'ultra']]) {
     state.options = { ...state.options, model: '', effort };
     write(state);
-    assert.equal(payload.label, `Codex：task（${expected}推理）`);
+    assert.equal(payload.label, `Codex：task（${expected}推理 · 普通）`);
   }
   state.options = { ...state.options, model: 'gpt-6.2-sol', effort: 'high' };
-  for (const [tier, expected] of [['default', ''], ['fast', ' · 快速'], ['ultrafast', ' · 超快'], ['priority', ' · 优先'], ['flex', ' · 弹性'], ['turbo', ' · turbo']]) {
+  for (const [tier, expected] of [['default', ' · 普通'], ['fast', ' · 快速'], ['ultrafast', ' · 超快'], ['priority', ' · 优先'], ['flex', ' · 弹性'], ['turbo', ' · turbo']]) {
     fakeProcess.env = tier == null ? {} : { CODEX_SERVICE_TIER: tier };
     write(state);
     assert.equal(payload.label, `Codex：task（gpt-6.2-sol · 高档推理${expected}）`);
@@ -1969,7 +1981,7 @@ test('default sol high selects latest version and publishes resolved Matou title
   assert.match(result.stdout, /sol → gpt-6.1-sol（推理档位 high）/);
   const cards = fs.readdirSync(f.env.MATOU_AGENT_STATUS_DIR).filter(x => x.endsWith('.json'));
   assert.ok(cards.length);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(f.env.MATOU_AGENT_STATUS_DIR, cards[0]))).label, 'Codex：task（gpt-6.1-sol · 高档推理）');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.env.MATOU_AGENT_STATUS_DIR, cards[0]))).label, 'Codex：task（gpt-6.1-sol · 高档推理 · 普通）');
 });
 
 for (const [request, expected] of [['astra', 'gpt-6-astra'], ['luna', 'gpt-6-luna'], ['SoL', 'gpt-6.1-sol'], ['ASTRA', 'gpt-6-astra'], ['terra', 'gpt-5.6-terra']]) {
@@ -3558,7 +3570,12 @@ test('guide subcommand prints skill docs on demand and rejects unknown topics', 
   assert.match(main.stdout, /mt-foreman/);
   const brief = await f.run(['guide', 'brief']);
   assert.equal(brief.code, 0, brief.stderr);
-  assert.ok(brief.stdout.length > 0);
+  assert.match(brief.stdout, /每栏必填/);
+  const briefFile = path.join(f.root, 'brief-template.md');
+  fs.writeFileSync(briefFile, '## 唯一目标');
+  assert.equal((await f.run(['guide','brief'])).stdout, '## 唯一目标');
+  fs.unlinkSync(briefFile);
+  assert.equal((await f.run(['guide','brief'])).stdout, brief.stdout);
   const ref = await f.run(['guide', 'reference']);
   assert.equal(ref.code, 0, ref.stderr);
   assert.match(ref.stdout, /# 派活协作参考/);
@@ -3701,7 +3718,7 @@ test('Matou Codex speed resolves once by the same precedence in CLI arguments an
     { role: 'fast', env: 'ultrafast', expected: 'ultrafast', label: ' · 超快' },
     { role: 'fast', env: ' default ', expected: 'fast', label: ' · 快速' },
     { role: 'ultrafast', env: '  ', expected: 'ultrafast', label: ' · 超快' },
-    { role: 'fast', env: 'priority', cli: 'default', expected: 'default', label: '' },
+    { role: 'fast', env: 'priority', cli: 'default', expected: 'default', label: ' · 普通' },
     { role: 'fast', env: 'priority', cli: 'flex', expected: 'flex', label: ' · 弹性' },
   ];
   for (const [index, { role, env, cli, expected, label }] of cases.entries()) {

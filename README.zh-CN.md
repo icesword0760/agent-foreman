@@ -36,6 +36,7 @@
 - **流量查假死与自动重试**：一段时间静默先提醒，再在同一会话内退避重试。macOS 上监督进程会用 `nettop` 检查网络流量，正在长时间生成吐字时不会被误判成卡死。
 - **双向沟通**。协作者可以带着证据提出异议。阻塞提问用退出码 `7` 提醒主会话，用 `answer` 回复，用 `note` 补充信息。只有需要用户做决定时才打断用户。
 - **协作手册**。双方围绕用户原意、实际场景和验收标准工作。独立版可将[默认手册](skills/agent-foreman/handbook.md)另存到 `~/.claude/agent-foreman/handbook.md`，自由编辑全文。所有项目从下一轮使用新内容，移走自定义文件即可恢复默认。用 `guide` 查看当前手册。
+- **工作模板**。将 [交代书](skills/agent-foreman/brief-template.md) 或 [交活报告](skills/agent-foreman/report-template.md) 另存到同一目录，保留文件名即可单独修改。每栏必填，没有就写「无」。已发出的交代书不变。交活与验收使用同一轮开始时留存的报告模板。
 - **交付和验收分开**。协作者说明产物、验证证据、取舍和缺口。主会话先看实物，能自己补验就直接验。关键结果还没证实时保留「待验收」。记录验收意见不调用模型，续做时手册和反馈会占用本轮输入。
 - **并行推进与断点续跑**：内置多 worktree / 分支并行协作指引；监督进程与跟踪命令解耦，跟踪满 29 分钟退出码 `8` 交回时任务照常在后台跑，用 `watch` 随时重连。
 - **配置持久化与即时生效**：支持 `~/.claude/agent-foreman/config.json` 配置默认执行者、模型、推理档位、判卡/单轮/等回答时限和重试次数，并支持通过 `MATOU_FOREMAN_ROLES_FILE` 读取生态位、各家独立模型/速度档与二次转包开关。
@@ -97,7 +98,8 @@ cp -R agent-foreman/skills/agent-foreman ~/.claude/skills/
 | `answer <task> [n]` / `note <task>` | 回答退出码 7 提问 / 发送中途纠偏留言 |
 | `status <task>` / `stop <task>` | 查看状态 / 停止并清理 |
 | `roles` | 查看当前生效的各家 Agent 生态位、默认模型与二次转包策略 |
-| `guide <brief\|parallel\|reference>` | 按需查看交代书模板、并行指引或完整命令参考 |
+| `guide <brief\|report\|review\|parallel\|reference>` | 按需查看交代书、交活报告、验收步骤、并行指引或命令参考 |
+| `guide report <任务名> <轮次>` | 取回协作者这一轮使用的报告模板 |
 | `models` | 查看模型别名当前解析到的具体型号 |
 
 运行记录保存在 `~/.claude/agent-foreman/runs/<task>/`：交代书、全部事件、提问和回答、决定记录，以及每轮最终回复。完整选项、事件符号和退出码见 [`reference.md`](skills/agent-foreman/reference.md)。
@@ -124,4 +126,4 @@ MIT
 
 ## 维护默认规则
 
-在独立仓库根目录运行 `node tools/sync-matou.mjs ../matou` 核对默认手册、交代书模板和并行说明。加 `--write` 从码头源码更新这三份文件。两个版本的命令、运行逻辑和技能入口分别维护，个人配置不参与同步。
+在独立仓库根目录运行 `node tools/sync-matou.mjs ../matou` 核对默认手册、交代书、交活报告、验收步骤和并行说明。加 `--write` 从码头源码更新这五份文件。两个版本的命令、运行逻辑和技能入口分别维护，个人配置不参与同步。
