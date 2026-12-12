@@ -569,6 +569,32 @@ ${text}`);
   });
 }
 
+// Only warn about visible structure. Evidence and subitems are reviewed by the lead.
+function fieldNotice(kind, template, text) {
+  const heading = /^(?:#{2,6}\s+)?(?:[一二三四五六七八九十百]+、|[0-9]+[、.)])\s*|^#{2,6}\s+/;
+  const clean = s => s.replace(/^[* \t#：:\-]+|[* \t#：:\-]+$/g, '');
+  const fields = template.split(/\r?\n/).map(line => line.trim().replace(/^\*+/, ''))
+    .filter(line => heading.test(line)).map(line => clean(line.replace(heading, '').split(/[：:]/, 1)[0])).filter(Boolean);
+  if (!fields.length) return `${kind}未识别到分栏标题，请按原文逐项核对。`;
+  const names = new Set(fields);
+  const missing = new Set(fields);
+  let current;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const body = line.trim().replace(/^[-* ]+/, '').replace(heading, '');
+    const i = body.search(/[：:]/);
+    const label = clean(i < 0 ? body : body.slice(0, i));
+    if (names.has(label)) {
+      current = label;
+      if (i < 0 || !clean(body.slice(i + 1))) continue;
+    }
+    if (!current || !clean(line)) continue;
+    missing.delete(current);
+    current = undefined;
+  }
+  if (missing.size) return `${kind}可能漏填或留空：${short([...missing].join('、'), 300)}。请逐栏核对，没有就写「无」。`;
+}
+
 function finalText(state) {
   const task = state.task;
   const last = state.turns.at(-1);
@@ -581,6 +607,13 @@ function finalText(state) {
   else text = `❌ ${task} 失败：${short(state.error, 1000)}`;
   let reply = '';
   try { reply = fs.readFileSync(last.files.last, 'utf8'); } catch { /* no reply */ }
+  if (state.status === 'completed' && !review) {
+    let template;
+    try { template = fs.readFileSync(path.join(runDir(task), `turn-${last.n}.report.md`), 'utf8'); }
+    catch { /* Older rounds did not save templates. */ }
+    const notice = template && fieldNotice('交活报告', template, reply);
+    if (notice) text += `\n${clock(state.endedAt)} ⚠ ${notice}`;
+  }
   if (state.status !== 'stopped' && (state.status === 'completed' || reply.trim())) {
     const chars = Array.from(reply);
     if (chars.length > 6000) reply = chars.slice(0, 6000).join('') + `…（完整内容见 ${last.files.last}）`;
@@ -760,7 +793,7 @@ ${review ? `- 上轮验收反馈（${reviewLabels[review.verdict]}）：${review
 - 自己做的取舍随时追加到 ${path.join(dir, 'decisions.md')}，每条写清决定和理由。
 - 到达交代中写明的关卡时停下。交活前运行 ${runDirPrefix()}node "${SCRIPT}" guide report ${shellTask(state.task)} ${state.turns.length + 1} 读取本轮交活报告模板，只用于发给主会话的报告。每栏必填，没有就写「无」，不得删栏或留空。未验证的事项须说明原因及影响。${peers.length || !['dsh', 'agy'].includes(state.agent) ? `
 - 通过 Foreman 转派前先运行 ${runDirPrefix()}node "${SCRIPT}" guide brief 逐栏写交代书，每栏必填，没有就写「无」。
-- 派任何子代理（${peers.length ? 'Foreman 子任务或允许的内部子代理' : 'DSH 子任务、spawn_agent 子代理'}）时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分：写清原因、方案（改哪些地方、用什么做法）和已定的决定，具体怎么写由它定，只有你已确切知道做法时才写到步骤；方案要先调研才定得下来的，先让它只交调研结果和方案建议，你定了再让它做；要求它交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；交付时注明子任务中影响目标的取舍、风险和来源。` : ''}${peerDispatchInstructions(state, peers)}${legacyDsh ? `
+- 派任何子代理（${peers.length ? 'Foreman 子任务或允许的内部子代理' : 'DSH 子任务、spawn_agent 子代理'}）时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分：写清原因、方案（改哪些地方、用什么做法）和已定的决定，具体怎么写由它定，只有你已确切知道做法时才写到步骤；方案要先调研才定得下来的，先让它只交调研结果和方案建议，你定了再让它做；要求它交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；把它做的决定逐条并入交活报告，注明来自哪个子代理、取舍和风险。` : ''}${peerDispatchInstructions(state, peers)}${legacyDsh ? `
 前端 UI 设计的部分（页面和组件的视觉设计、布局、样式、交互外观，以及把它们实现成前端界面代码）交给 DSH 子代理：运行下面的命令派活（命令超时设为 10 分钟；它跟踪满 29 分钟会以退出码 8 交回，按最后一行的命令继续跟踪；退出码 7 表示它在提问，按提示回答后继续跟踪）：
   FOREMAN_RUN_DIR="${RUNS}" node "${SCRIPT}" start ${shellTask(state.task)}-界面-01 --agent dsh --cd <工作目录> <<'EOF'
   交代：用户要什么、已定的设计决定（配色、字号、间距、文案原文等）、要改哪些文件、不能碰什么、做完交回什么（截图或样稿路径）
@@ -770,7 +803,7 @@ ${review ? `- 上轮验收反馈（${reviewLabels[review.verdict]}）：${review
 - 工作目录（也就是当前目录）是 ${state.options.cd}，交代里的相对路径都按它算；运行目录 ${dir} 只用来写进度、日志和决定清单。
 - 提问一律用上面的 ask 命令，不要用 ask_question 工具：这里没有人能在界面上回答它。
 - ask 命令会一直等到有回答，最长 ${askWaitMin} 分钟。它如果被转到后台运行，用 command_status 等它结束、拿到输出里的回答后再继续，不要没等到就往下做。
-${isAgyOrchestrator ? `- 可以按需要派子代理（define_subagent、invoke_subagent 等）并行做，一两步就能做完的活自己做。派子代理时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分和要交回的东西；要求它每完成一步向 ${progress} 追加一行「时间 子代理名 步骤 结果」，只在工作目录内写文件，遇到要确认的问题交回给你、不要用 ask_question，并交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；交付时注明子任务中影响目标的取舍、风险和来源。` : peers.length
+${isAgyOrchestrator ? `- 可以按需要派子代理（define_subagent、invoke_subagent 等）并行做，一两步就能做完的活自己做。派子代理时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分和要交回的东西；要求它每完成一步向 ${progress} 追加一行「时间 子代理名 步骤 结果」，只在工作目录内写文件，遇到要确认的问题交回给你、不要用 ask_question，并交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；把它做的决定逐条并入交活报告，注明来自哪个子代理、取舍和风险。` : peers.length
     ? '- Antigravity 的内部子代理（browser_subagent、invoke_subagent、define_subagent 等）禁用。外部协作使用上面的 Foreman 命令。'
     : '- 不要派生子代理（browser_subagent、invoke_subagent、define_subagent 等），全部自己做。'}` : ''}`;
 
@@ -1805,6 +1838,13 @@ async function main() {
   if (agentStatusDir && path.isAbsolute(agentStatusDir)) state.options.agentStatusDir = agentStatusDir;
   fs.mkdirSync(path.join(runDir(task), 'logs'), { recursive: true });
   const offset = feedSize(task);
+  if (cmd === 'start') {
+    let template;
+    try { template = dispatchDocument('brief-template.md'); }
+    catch { /* A failed check must not silently replace the user's template. */ }
+    const notice = template ? fieldNotice('交代书', template, prompt) : '无法读取交代书模板，请核对原始交代。';
+    if (notice) feed(state, `⚠ ${notice}`);
+  }
   if (agent === 'dsh') configureDsh(state);
   else if (agent === 'agy') {
     let request = cmd === 'start' ? state.options.model : opts.model;

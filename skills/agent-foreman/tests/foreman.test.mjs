@@ -1435,6 +1435,8 @@ test('review separates delivery from acceptance and sends feedback to the next r
   assert.equal(start.code, 0, start.stderr);
   assert.match(start.stdout, /已交付，待验收/);
   assert.doesNotMatch(start.stdout, /验收通过|回复缺少/);
+  assert.match(start.stdout, /交代书可能漏填或留空：目标、实际场景/);
+  assert.match(start.stdout, /交活报告可能漏填或留空：完成情况、实际成果/);
   const first = f.calls()[0].prompt;
   assert.ok(first.includes(transcript));
   assert.doesNotMatch(first, /do not inline this private text/);
@@ -1476,11 +1478,30 @@ test('review separates delivery from acceptance and sends feedback to the next r
   assert.match(second, /guide report task 2/);
   assert.equal((await template(2)).stdout, customReport);
   assert.doesNotMatch(second, /专用交付清单/);
+  assert.match(next.stdout, /交活报告可能漏填或留空：专用交付清单/);
+  assert.doesNotMatch(next.stdout, /交代书可能漏填/);
   assert.doesNotMatch(second, /开工前先对齐/);
   assert.equal((await record(1, 'accept', '过期')).code, 1);
   assert.equal((await record(2, 'accept', '实机复核通过')).code, 0);
   assert.match((await f.run(['status','task'])).stdout, /实机复核通过/);
   assert.match((await f.run(['watch','task'])).stdout, /验收通过/);
+});
+
+test('watch checks the saved headings before truncating a reply and leaves free prose for review', async (t) => {
+  const f = fixture(t, 'ok');
+  fs.writeFileSync(path.join(f.root, 'report-template.md'), '## 产物\n## 证据\n## 遗留');
+  fs.writeFileSync(path.join(f.root, 'brief-template.md'), '请依照需求说明目标');
+  const start = await f.run(f.start(), '测试');
+  assert.equal(start.code, 0, start.stderr);
+  assert.match(start.stdout, /交代书未识别到分栏标题/);
+  fs.unlinkSync(path.join(f.root, 'report-template.md'));
+  const reply = f.state().turns[0].files.last;
+  fs.writeFileSync(reply, '**产物**：\n## 遗留\n无');
+  assert.match((await f.run(['watch','task'])).stdout, /可能漏填或留空：产物、证据。/);
+  fs.writeFileSync(reply, '产物：文件\n证据：' + '长'.repeat(6200) + '\n遗留：无');
+  const full = await f.run(['watch','task']);
+  assert.match(full.stdout, /完整内容见/);
+  assert.doesNotMatch(full.stdout, /可能漏填/);
 });
 
 test('concurrent asks allocate unique numbers; late answers remain available after timeout', async (t) => {
@@ -2659,7 +2680,11 @@ function agyModelCalls(f) {
 function assertAgyOrchestratorProtocol(prompt, dir) {
   assert.doesNotMatch(prompt, /也不要派生子 Agent|不要派生子代理（browser_subagent/);
   assert.ok(prompt.includes('- 不要使用 agent-foreman 技能，不要再启动 codex。\n'));
-  assert.ok(prompt.includes(`- 可以按需要派子代理（define_subagent、invoke_subagent 等）并行做，一两步就能做完的活自己做。派子代理时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分和要交回的东西；要求它每完成一步向 ${path.join(dir, 'progress.log')} 追加一行「时间 子代理名 步骤 结果」，只在工作目录内写文件，遇到要确认的问题交回给你、不要用 ask_question，并交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；交付时注明子任务中影响目标的取舍、风险和来源。`));
+  assert.match(prompt, /可以按需要派子代理.*一两步就能做完的活自己做/);
+  assert.ok(prompt.includes(`先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你`));
+  assert.ok(prompt.includes(`每完成一步向 ${path.join(dir, 'progress.log')} 追加一行「时间 子代理名 步骤 结果」`));
+  assert.match(prompt, /只在工作目录内写文件.*不要用 ask_question.*交回自己做的决定/);
+  assert.match(prompt, /先对照原始交代里的用户意图.*逐条并入交活报告.*注明来自哪个子代理、取舍和风险/);
 }
 
 function assertAgyNoSubagentsProtocol(prompt) {
