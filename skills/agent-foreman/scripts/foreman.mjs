@@ -172,8 +172,8 @@ const FATAL = /\b40[13]\b|unauthori[sz]ed|not logged in|please (log|sign) in|inv
 const RETRYABLE = /capacity|\b429\b|\b5\d\d\b|overloaded|rate.?limit|reconnect|stream disconnected|timed? ?out|AI 专线|ECONN|ETIMEDOUT|network|connection/i;
 
 const usage = `Usage:
-  mt-foreman guide [brief|report|review|parallel|reference]
-  mt-foreman guide report <task> <round>
+  mt-foreman guide [kickoff|brief|report|review|parallel|reference]
+  mt-foreman guide <kickoff|report|review> <task> <round>
   mt-foreman roles
   mt-foreman config  (outside Matou: node scripts/foreman.mjs config)
   mt-foreman models [--model M] [--effort E] [--refresh-models]
@@ -221,10 +221,10 @@ function parseArgs(argv) {
   }
   if (cmd === 'guide') {
     const topic = argv[1];
-    if (topic === 'report' && argv.length === 4 && /^[1-9]\d*$/.test(argv[3]) && Number.isSafeInteger(Number(argv[3]))) {
-      return { cmd: 'reportForTurn', task: argv[2], opts: { round: Number(argv[3]) } };
+    if (['kickoff', 'report', 'review'].includes(topic) && argv.length === 4 && /^[1-9]\d*$/.test(argv[3]) && Number.isSafeInteger(Number(argv[3]))) {
+      return { cmd: 'guideForTurn', task: argv[2], opts: { topic, round: Number(argv[3]) } };
     }
-    if (argv.length > 2 || (topic != null && !['brief', 'report', 'review', 'parallel', 'reference'].includes(topic))) {
+    if (argv.length > 2 || (topic != null && !['kickoff', 'brief', 'report', 'review', 'parallel', 'reference'].includes(topic))) {
       throw new Error(usage);
     }
     return { cmd, task: topic, opts: { addDirs: [] } };
@@ -742,7 +742,8 @@ function protocolFooter(state, review) {
 ${rules}
 
 ## 运行约定
-- 你是协作者。本轮为${state.threadId ? '续做，沿用已确认的任务决定' : '新会话首次开工。开工前先对齐，说明目标、疑问、风险和做法，按下方 ask 提问，收到答复再动手。交代书明确跳过的纯机械操作除外'}。手册不改变用户授权、项目限制和任务目标。
+- 你是协作者。本轮为${state.threadId ? '续做，沿用已确认的任务决定' : '新会话首次开工'}。手册不改变用户授权、项目限制和任务目标。
+- 本轮动手前运行 ${runDirPrefix()}node "${SCRIPT}" guide kickoff ${shellTask(state.task)} ${state.turns.length + 1}，按本轮「开工与沟通」处理对齐、提问和分歧。需提问用下方 ask。
 ${review ? `- 上轮验收反馈（${reviewLabels[review.verdict]}）：${review.text}\n` : ''}${transcript ? `- 发起会话原始记录：${transcript}。按需核对用户原话，无须通读，已否决的想法不算结论。\n` : ''}- 付费、对外发送、发布、删除数据或不可逆操作须先得到用户授权。
 - ${dispatchRule}
 - 需要的工具（如某个 MCP 服务）一开始没出现时，先等 30 秒再查一次，仍然没有才算没有；不要一看不到就下结论或改用别的办法。
@@ -757,9 +758,9 @@ ${review ? `- 上轮验收反馈（${reviewLabels[review.verdict]}）：${review
 - 进度：每完成一个步骤，向 ${progress} 追加一行「时间 步骤 结果」。
 - 长命令（安装、渲染、录屏等超过 1 分钟的命令）把输出 tee 到 ${path.join(dir, 'logs')}/ 下的日志文件，例如 \`cmd 2>&1 | tee ${path.join(dir, 'logs')}/render.log\`。
 - 自己做的取舍随时追加到 ${path.join(dir, 'decisions.md')}，每条写清决定和理由。
-- 有分歧先核对用户原话并带证据提问。答复后仍有分歧，暂停争议部分，再问并注明「请升级给用户」。等不到答复不要擅自决定。
 - 到达交代中写明的关卡时停下。交活前运行 ${runDirPrefix()}node "${SCRIPT}" guide report ${shellTask(state.task)} ${state.turns.length + 1} 读取本轮交活报告模板，只用于发给主会话的报告。每栏必填，没有就写「无」，不得删栏或留空。未验证的事项须说明原因及影响。${peers.length || !['dsh', 'agy'].includes(state.agent) ? `
-- 通过 Foreman 转派前先运行 ${runDirPrefix()}node "${SCRIPT}" guide brief 逐栏写交代书。派任何子代理（${peers.length ? 'Foreman 子任务或允许的内部子代理' : 'DSH 子任务、spawn_agent 子代理'}）时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分：写清原因、方案（改哪些地方、用什么做法）和已定的决定，具体怎么写由它定，只有你已确切知道做法时才写到步骤；方案要先调研才定得下来的，先让它只交调研结果和方案建议，你定了再让它做；要求它交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；交付时注明子任务中影响目标的取舍、风险和来源。` : ''}${peerDispatchInstructions(state, peers)}${legacyDsh ? `
+- 通过 Foreman 转派前先运行 ${runDirPrefix()}node "${SCRIPT}" guide brief 逐栏写交代书，每栏必填，没有就写「无」。
+- 派任何子代理（${peers.length ? 'Foreman 子任务或允许的内部子代理' : 'DSH 子任务、spawn_agent 子代理'}）时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分：写清原因、方案（改哪些地方、用什么做法）和已定的决定，具体怎么写由它定，只有你已确切知道做法时才写到步骤；方案要先调研才定得下来的，先让它只交调研结果和方案建议，你定了再让它做；要求它交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；交付时注明子任务中影响目标的取舍、风险和来源。` : ''}${peerDispatchInstructions(state, peers)}${legacyDsh ? `
 前端 UI 设计的部分（页面和组件的视觉设计、布局、样式、交互外观，以及把它们实现成前端界面代码）交给 DSH 子代理：运行下面的命令派活（命令超时设为 10 分钟；它跟踪满 29 分钟会以退出码 8 交回，按最后一行的命令继续跟踪；退出码 7 表示它在提问，按提示回答后继续跟踪）：
   FOREMAN_RUN_DIR="${RUNS}" node "${SCRIPT}" start ${shellTask(state.task)}-界面-01 --agent dsh --cd <工作目录> <<'EOF'
   交代：用户要什么、已定的设计决定（配色、字号、间距、文案原文等）、要改哪些文件、不能碰什么、做完交回什么（截图或样稿路径）
@@ -1103,7 +1104,9 @@ function runTurn(state, prompt, review) {
     stderr: path.join(dir, `turn-${n}.stderr.log`),
     last: path.join(dir, `turn-${n}.last.txt`),
   };
-  fs.writeFileSync(path.join(dir, `turn-${n}.report.md`), dispatchDocument('report-template.md'));
+  for (const topic of ['kickoff', 'report', 'review']) {
+    fs.writeFileSync(path.join(dir, `turn-${n}.${topic}.md`), dispatchDocument(topic === 'report' ? 'report-template.md' : topic + '.md'));
+  }
   const fullPrompt = prompt + protocolFooter(state, review);
   fs.writeFileSync(files.prompt, fullPrompt);
   const resume = Boolean(state.threadId);
@@ -1467,7 +1470,7 @@ function ensureOpen(task) {
 }
 function waitTimeout(m) {
   return `等了 ${m} 分钟没有收到回答。
-需要授权的操作请停下等待，其他问题按本轮协作手册处理。用 inbox 查看迟到的回答。`;
+需要授权的操作请停下等待。其他问题按本轮「开工与沟通」处理，未明确时暂停相关工作并说明在等什么。用 inbox 查看迟到的回答。`;
 }
 async function mailboxCommand(cmd, task, opts) {
   loadState(task);
@@ -1659,8 +1662,11 @@ async function main() {
       process.stdout.write(dispatchDocument(task + '-template.md'));
       return 0;
     }
+    if (task === 'kickoff' || task === 'review') {
+      process.stdout.write(dispatchDocument(task + '.md'));
+      return 0;
+    }
     const files = {
-      review: 'review.md',
       parallel: 'parallel.md',
       reference: 'reference.md',
     };
@@ -1678,12 +1684,12 @@ async function main() {
     process.stdout.write(content);
     return 0;
   }
-  if (!['reportForTurn', 'review', 'start', 'send', 'resume', 'watch', 'status', 'stop', 'ask', 'answer', 'note', 'inbox', '_supervise', '_detach'].includes(cmd) || task == null) throw new Error(usage);
+  if (!['guideForTurn', 'review', 'start', 'send', 'resume', 'watch', 'status', 'stop', 'ask', 'answer', 'note', 'inbox', '_supervise', '_detach'].includes(cmd) || task == null) throw new Error(usage);
   if (!task || task.startsWith('.') || /[\s\p{White_Space}'"`/\\\0]/u.test(task) || Array.from(task).length > 40) {
     throw new Error('任务名不能包含空格、引号或斜杠，最长 40 个字');
   }
-  if (cmd === 'reportForTurn') {
-    process.stdout.write(fs.readFileSync(path.join(runDir(task), `turn-${opts.round}.report.md`), 'utf8'));
+  if (cmd === 'guideForTurn') {
+    process.stdout.write(fs.readFileSync(path.join(runDir(task), `turn-${opts.round}.${opts.topic}.md`), 'utf8'));
     return 0;
   }
   if (cmd === 'review') return reviewTurn(task, opts);

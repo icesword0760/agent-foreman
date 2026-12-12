@@ -35,7 +35,7 @@ Works out of the box with sensible defaults, while letting you **change rules or
 - **Live event stream.** Every step the worker takes (commands, file edits, progress milestones) streams out as one-line events — asynchronously into `Monitor` (e.g., Claude Code) or via long-timeout shell commands in other agents.
 - **Traffic-aware stall detection &amp; retries.** Silence triggers a warning, then a same-session retry with backoff. On macOS, the supervisor checks network traffic via `nettop` so long silent generation is never mistaken for a hang.
 - **Two-way communication.** Collaborators can challenge the plan with evidence. A blocking question returns exit code `7`. The lead can reply with `answer`, provide updates with `note`, and involve the user only when a decision requires them.
-- **Shared handbook.** Copy the [default handbook](skills/agent-foreman/handbook.md) to `~/.claude/agent-foreman/handbook.md` to customize it across projects. Edits apply on the next turn. Move the file aside to restore the default. Run `guide` to see the active text.
+- **Shared handbook.** Copy the [default handbook](skills/agent-foreman/handbook.md) to `~/.claude/agent-foreman/handbook.md` to customize it across projects. You can also copy [kickoff.md](skills/agent-foreman/kickoff.md) and [review.md](skills/agent-foreman/review.md) into the same directory to edit them independently. Edits apply on the next turn. Move the file aside to restore the default. Run `guide` to see the active text.
 - **Templates.** Copy the [brief](skills/agent-foreman/brief-template.md) or [delivery report](skills/agent-foreman/report-template.md) into the same directory under its original filename. Fill every field or write “None”. Changes leave past briefs intact. Delivery and review share the template captured at the start of the round.
 - **Delivery and review.** The collaborator reports artifacts, verification, tradeoffs, and gaps. The lead checks the result, fills verification gaps when possible, and leaves unverified outcomes pending. Recording a review makes no model call. Follow-up prompts include the handbook and feedback, which consume input tokens.
 - **Parallel work &amp; timeout-proof watching.** Includes git worktree/branch parallel guidance; the supervisor runs detached from the watcher, so a 29-minute watch timeout (exit code `8`) never kills the worker — just re-attach with `watch`.
@@ -98,8 +98,8 @@ Commands in `skills/agent-foreman/scripts/foreman.mjs` (or `mt-foreman` inside M
 | `answer <task> [n]` / `note <task>` | Answer an exit-code-7 question / leave a mid-run note |
 | `status <task>` / `stop <task>` | Inspect / stop and clean up |
 | `roles` | Inspect active per-agent roles, default models, and sub-dispatch policy |
-| `guide <brief\|report\|review\|parallel\|reference>` | Read the brief, delivery report, review steps, parallel guide, or CLI reference on demand |
-| `guide report <task> <round>` | Retrieve the report template for that round |
+| `guide <kickoff\|brief\|report\|review\|parallel\|reference>` | Read kickoff rules, the brief, delivery report, review steps, parallel guide, or CLI reference on demand |
+| `guide report <task> <round>` | Retrieve that round’s report template. Use kickoff or review in place of report for the corresponding rules |
 | `models` | Show how model keywords currently resolve |
 
 Run records live in `~/.claude/agent-foreman/runs/<task>/`: briefs, full event logs, Q&amp;A, decision logs, and final replies. See [`reference.md`](skills/agent-foreman/reference.md) for all flags, event symbols, and exit codes.
@@ -126,4 +126,4 @@ MIT
 
 ## Maintaining shared defaults
 
-Run `node tools/sync-matou.mjs ../matou` from the repository root to compare the handbook, brief, report, review steps, and parallel guide. Add `--write` to copy those defaults from a Matou checkout. The commands, runtime logic, and skill entry points are maintained separately. Personal settings stay local.
+Run `node tools/sync-matou.mjs ../matou` from the repository root to compare the handbook, kickoff rules, brief, report, review steps, and parallel guide. Add `--write` to copy those defaults from a Matou checkout. The commands, runtime logic, and skill entry points are maintained separately. Personal settings stay local.

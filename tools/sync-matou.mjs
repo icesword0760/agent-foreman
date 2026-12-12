@@ -13,6 +13,7 @@ const files = {
   'handbook.md': 'core/src/dispatch-handbook.md',
   'brief-template.md': skill + '/brief-template.md',
   'report-template.md': skill + '/report-template.md',
+  'kickoff.md': skill + '/kickoff.md',
   'review.md': skill + '/review.md',
   'parallel.md': skill + '/parallel.md',
 };

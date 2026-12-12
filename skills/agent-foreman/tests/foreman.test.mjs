@@ -1332,7 +1332,7 @@ test('ask timeout prints exact instructions and publishes event on short turns',
     assert.equal((await f.run(['watch', 'task'])).code, 0);
   }
   const expected = `等了 0.003 分钟没有收到回答。
-需要授权的操作请停下等待，其他问题按本轮协作手册处理。用 inbox 查看迟到的回答。
+需要授权的操作请停下等待。其他问题按本轮「开工与沟通」处理，未明确时暂停相关工作并说明在等什么。用 inbox 查看迟到的回答。
 `;
   assert.equal(fs.readFileSync(path.join(f.root, 'fake/answer.txt'), 'utf8'), expected);
   assert.match(f.feed(), /⏳ task #1 等了 0.003 分钟没有回答，Codex 按约定处理/);
@@ -1438,8 +1438,11 @@ test('review separates delivery from acceptance and sends feedback to the next r
   const first = f.calls()[0].prompt;
   assert.ok(first.includes(transcript));
   assert.doesNotMatch(first, /do not inline this private text/);
-  assert.match(first, /开工前先对齐/);
-  assert.match(first, /请升级给用户/);
+  assert.match(first, /guide kickoff task 1/);
+  assert.doesNotMatch(first, /请升级给用户/);
+  const phase = async (topic, n) => (await f.run(['guide', topic, 'task', String(n)])).stdout;
+  fs.writeFileSync(path.join(f.root, 'kickoff.md'), '开工先核对样本');
+  assert.match(await phase('kickoff', 1), /请升级给用户/);
   const template = (n) => f.run(['guide', 'report', 'task', String(n)]);
   assert.match(first, /guide report task 1/);
   assert.doesNotMatch(first, /四、验证缺口/);
@@ -1448,7 +1451,9 @@ test('review separates delivery from acceptance and sends feedback to the next r
   assert.match((await template(1)).stdout, /四、验证缺口/);
   assert.equal((await f.run(['guide','report'])).stdout, customReport);
   assert.equal((await f.run(['guide','report','../bad','1'])).code, 1);
-  assert.match((await f.run(['guide','review'])).stdout, /独立判断/);
+  fs.writeFileSync(path.join(f.root, 'review.md'), '按样本验收');
+  assert.match(await phase('review', 1), /独立判断/);
+  assert.equal((await f.run(['guide','review'])).stdout, '按样本验收');
   const record = (round, action, text) => f.run(['review', 'task', String(round), action], text);
   assert.equal((await record(1, 'decision', '用户需要确认范围')).code, 0);
   assert.match((await f.run(['watch', 'task'])).stdout, /待用户决策/);
@@ -1463,6 +1468,11 @@ test('review separates delivery from acceptance and sends feedback to the next r
   const second = f.calls()[1].prompt;
   assert.ok(second.includes(custom) && second.includes(transcript));
   assert.match(second, /缺少真机验证/);
+  assert.match(second, /guide kickoff task 2/);
+  assert.equal(await phase('kickoff', 2), '开工先核对样本');
+  fs.unlinkSync(path.join(f.root, 'review.md'));
+  assert.equal(await phase('review', 2), '按样本验收');
+  assert.match((await f.run(['guide','review'])).stdout, /独立判断/);
   assert.match(second, /guide report task 2/);
   assert.equal((await template(2)).stdout, customReport);
   assert.doesNotMatch(second, /专用交付清单/);

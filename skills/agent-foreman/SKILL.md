@@ -10,7 +10,7 @@ description: Use whenever work is handed to another coding agent — the user sa
 ## 按任务进度查看
 
 - 分工按当前角色配置。没有配置时以 Codex 为主，界面设计可交给 DSH，用户点名时才用 Antigravity。模型、其他技能衔接和异常处理见 `foreman guide reference`。并行前读 `foreman guide parallel`。
-- 派活前先运行 `foreman guide brief`，用当前模板写交代书。每栏必填，没有就写「无」，不得删栏或留空。确认范围与独占资源，保留已有未提交改动，禁止 stash 或 reset 清场。付费、对外发送、发布、删除数据等须有用户授权。
-- 启动用 `foreman start 任务名 --cd "工作目录" --brief "交代书.md"`。有可共享的原始记录时可追加 `--transcript "原始记录路径"`。任务名全局唯一。优先用 Monitor 跟踪。退出码 8 时用 `foreman watch 任务名` 接续，不要重派。
-- 首次开工先对齐目标、风险和做法，逐条回答问题。纯机械任务可在交代书中明确跳过。退出码 7 时读完整问题，用 `foreman answer 任务名 1 --message "回答.md"` 回复对应编号，再用 watch 跟踪。分歧先核对用户原话，收到「请升级给用户」或同一问题两轮未解决才请用户决策。
-- 收到「已交付，待验收」先读 `foreman guide review`，核对本轮报告和实物。缺少验证时先补验，未证实就保留待验收。按指引运行 `foreman review` 记录结论。用 `foreman send 任务名 --message "补充交代.md"` 返工或续做。交活报告仅供主会话验收，向用户汇报时先讲实际效果和风险。
+- 派活前读 `foreman guide kickoff`，再运行 `foreman guide brief`，用当前模板写交代书。每栏必填，没有就写「无」，不得删栏或留空。确认范围与独占资源，保留已有未提交改动，禁止 stash 或 reset 清场。付费、对外发送、发布、删除数据等须有用户授权。
+- 启动用 `foreman start 任务名 --cd "工作目录" --brief "交代书.md"`。知道本会话记录路径且允许共享时，追加 `--transcript "原始记录路径"`，只传路径，不另做摘要。没有可共享的路径就省略。任务名全局唯一。有 Monitor 时用它跟踪（timeout_ms 设为 1800000），否则使用长超时的 shell。单轮超时先查进度再续做。退出码 8 时用 `foreman watch 任务名` 接续，不要重派。
+- 收到提问或遇到分歧时读 `foreman guide kickoff 任务名 轮次`，按当轮约定处理。退出码 7 时读完整问题，把答复和理由写入 UTF-8 文件，用 `foreman answer 任务名 1 --message "回答.md"` 回复对应编号，再用 watch 跟踪。非阻塞问题不会结束跟踪。用 `note` 补充留言。
+- 收到「已交付，待验收」先读 `foreman guide review 任务名 轮次` 和 `foreman guide report 任务名 轮次`。旧任务没有留存时，用 `foreman guide review` 并按当时的交代验收。核对实物和每栏回应，未证实就保留待验收。把结论写入反馈文件，用 `foreman review 任务名 轮次 accept --message "反馈.md"` 记录通过，返工用 `rework`，待用户决定用 `decision`。用 `foreman send 任务名 --message "补充交代.md"` 返工或续做。交活报告仅供主会话验收，向用户汇报时先讲实际效果和风险。
