@@ -669,14 +669,14 @@ test('ok: stdin brief, ordered feed, reply, thread id, and terminal watch', asyn
   const f = fixture(t, 'ok');
   const result = await f.run(f.start(), '执行测试任务');
   assert.equal(result.code, 0, result.stderr);
-  assert.match(result.stdout, /▶[\s\S]*✅[\s\S]*--- Codex 回复 ---[\s\S]*假 Codex 回复：任务完成。/);
+  assert.match(result.stdout, /▶[\s\S]*📦[\s\S]*--- Codex 回复 ---[\s\S]*假 Codex 回复：任务完成。/);
   assert.doesNotMatch(result.stdout, /进行中/);
   assert.match(result.stdout, /^\d\d:\d\d:\d\d sol → gpt-6\.1-sol（推理档位 high）\n\d\d:\d\d:\d\d 界面操作子代理 → gpt-5\.6-terra（推理档位 high）\n\d\d:\d\d:\d\d ▶/);
   assert.equal(f.state().threadId, 'fake-thread-001');
   assert.match(f.calls()[0].prompt, /执行测试任务[\s\S]*运行约定/);
   const replay = await f.run(['watch', 'task']);
   assert.equal(replay.code, 0);
-  assert.match(replay.stdout, /✅[\s\S]*第二行完整保留。/);
+  assert.match(replay.stdout, /📦[\s\S]*第二行完整保留。/);
   assert.doesNotMatch(replay.stdout, /▶/);
   t.diagnostic('ok feed.log 原文：\n' + f.feed());
 });
@@ -720,7 +720,7 @@ test('stall-then-ok: warning, watchdog, retry, completion', async (t) => {
   const f = fixture(t, 'stall-then-ok');
   const result = await f.run(f.start(), '继续任务');
   assert.equal(result.code, 0, result.stderr);
-  assert.match(f.feed(), /⏸[\s\S]*✖[\s\S]*⚠ task 卡住；0\.01 分钟后第 1\/1 次重试[\s\S]*✅/);
+  assert.match(f.feed(), /⏸[\s\S]*✖[\s\S]*⚠ task 卡住；0\.01 分钟后第 1\/1 次重试[\s\S]*📦/);
   assert.equal(f.calls().length, 2);
   assert.equal(f.state().turns[0].result, 'stalled');
   t.diagnostic('stall-then-ok feed.log 原文：\n' + f.feed());
@@ -729,7 +729,7 @@ test('stall-then-ok: warning, watchdog, retry, completion', async (t) => {
 test('retry-then-ok: capacity failure resumes and succeeds', async (t) => {
   const f = fixture(t, 'retry-then-ok');
   assert.equal((await f.run(f.start(), 'retry')).code, 0);
-  assert.match(f.feed(), /⚠.*429 Selected model is at capacity.*1\/1 次重试[\s\S]*✅/);
+  assert.match(f.feed(), /⚠.*429 Selected model is at capacity.*1\/1 次重试[\s\S]*📦/);
   assert.equal(f.calls()[1].thread, f.calls()[0].thread);
 });
 
@@ -967,7 +967,7 @@ test('statusline: HUD, activity, idle warning, recent completion, invalid stdin,
     assert.equal(plain.split('\n')[0], 'HUD');
     assert.match(plain, /Codex·running  运行 npm test · 45秒/);
     assert.match(result.stdout, /\x1b\[33m⚠ 5分钟没动静\x1b\[0m · 1时05分/);
-    assert.match(result.stdout, /\x1b\[32m✅ 本轮完成\x1b\[0m · 3分12秒/);
+    assert.match(result.stdout, /\x1b\[33m📦 已交付，待验收\x1b\[0m · 3分12秒/);
     assert.doesNotMatch(plain, /Codex·old/);
     assert.ok(plain.indexOf('quiet') < plain.indexOf('running'));
     assert.ok(plain.indexOf('running') < plain.indexOf('completed'));
@@ -1148,7 +1148,7 @@ test('Matou: running metadata, quiet warning, completion and atomic cleanup', as
   assert.match(f.agent().detail, /^\d+ 秒没有动静 · 运行 echo hello$/);
   assert.equal((await run.result).code, 0);
   assert.equal(f.agent().state, 'completed');
-  assert.equal(f.agent().detail, '本轮完成');
+  assert.equal(f.agent().detail, '已交付，待验收');
   assert.deepEqual(fs.readdirSync(f.dir), ['codex-task.json']);
 });
 
@@ -1332,8 +1332,7 @@ test('ask timeout prints exact instructions and publishes event on short turns',
     assert.equal((await f.run(['watch', 'task'])).code, 0);
   }
   const expected = `等了 0.003 分钟没有收到回答。
-- 如果这个问题涉及产品范围、用户能看到的取舍、删除数据或其他不可逆的操作：现在停下，不要自己决定。在最终回复里列出这个问题，然后结束本轮。
-- 其他问题：按你提问时写的倾向做法继续，并把它写进「我自己做的决定」。之后每完成一个步骤运行 inbox，迟到的回答仍会送到。
+需要授权的操作请停下等待，其他问题按本轮协作手册处理。用 inbox 查看迟到的回答。
 `;
   assert.equal(fs.readFileSync(path.join(f.root, 'fake/answer.txt'), 'utf8'), expected);
   assert.match(f.feed(), /⏳ task #1 等了 0.003 分钟没有回答，Codex 按约定处理/);
@@ -1428,12 +1427,38 @@ for (const available of [false, true]) test(`Codex protocol includes DSH UI dele
   }
 });
 
-test('final reply decision checklist warning is conditional', async (t) => {
-  for (const scenario of ['ok', 'decisions']) {
-    const f = fixture(t, scenario);
-    assert.equal((await f.run(f.start(), 'test')).code, 0);
-    assert.equal(f.feed().includes('⚠ task 的回复缺少「我自己做的决定」'), scenario === 'ok');
-  }
+test('review separates delivery from acceptance and sends feedback to the next round', async (t) => {
+  const f = fixture(t, 'ok');
+  const transcript = path.join(f.root, '原始 会话.jsonl');
+  fs.writeFileSync(transcript, 'do not inline this private text');
+  const start = await f.run(f.start(['--transcript', transcript]), '测试首次交付');
+  assert.equal(start.code, 0, start.stderr);
+  assert.match(start.stdout, /已交付，待验收/);
+  assert.doesNotMatch(start.stdout, /验收通过|回复缺少/);
+  const first = f.calls()[0].prompt;
+  assert.ok(first.includes(transcript));
+  assert.doesNotMatch(first, /do not inline this private text/);
+  assert.match(first, /开工前先对齐/);
+  assert.match(first, /请升级给用户/);
+  const record = (round, action, text) => f.run(['review', 'task', String(round), action], text);
+  assert.equal((await record(1, 'decision', '用户需要确认范围')).code, 0);
+  assert.match((await f.run(['watch', 'task'])).stdout, /待用户决策/);
+  assert.equal((await record(1, 'rework', '缺少真机验证')).code, 0);
+  assert.equal((await record(1, 'accept', '不能改写结论')).code, 1);
+  assert.equal(f.calls().length, 1);
+  const custom = '交付先展示结果，保留风险。';
+  fs.writeFileSync(path.join(f.root, 'handbook.md'), custom);
+  assert.ok((await f.run(['guide'])).stdout.includes(custom));
+  const next = await f.run(['send','task'], '请继续');
+  assert.equal(next.code, 0, next.stderr);
+  const second = f.calls()[1].prompt;
+  assert.ok(second.includes(custom) && second.includes(transcript));
+  assert.match(second, /缺少真机验证/);
+  assert.doesNotMatch(second, /开工前先对齐/);
+  assert.equal((await record(1, 'accept', '过期')).code, 1);
+  assert.equal((await record(2, 'accept', '实机复核通过')).code, 0);
+  assert.match((await f.run(['status','task'])).stdout, /实机复核通过/);
+  assert.match((await f.run(['watch','task'])).stdout, /验收通过/);
 });
 
 test('concurrent asks allocate unique numbers; late answers remain available after timeout', async (t) => {
@@ -1736,9 +1761,9 @@ test('Matou preserves ASCII IDs and gives different Unicode tasks distinct SHA1 
 test('invalid task names are rejected by all task commands', async (t) => {
   const f = fixture(t, 'ok');
   const invalid = ['', '含 空格', '含\t制表', '含\n换行', '含\u3000空白', '含\u0085空白', "含'引号", '含"引号', '含`引号', '含/斜杠', '含\\斜杠', '.隐藏', '.', '..', '字'.repeat(41), '😀'.repeat(41)];
-  for (const command of ['start', 'send', 'resume', 'watch', 'status', 'stop', 'ask', 'answer', 'note', 'inbox']) {
+  for (const command of ['start', 'send', 'resume', 'watch', 'status', 'stop', 'ask', 'answer', 'note', 'inbox', 'review']) {
     for (const task of invalid) {
-      const result = await f.run([command, task], 'test');
+      const result = await f.run(command === 'review' ? [command, task, '1', 'accept'] : [command, task], 'test');
       assert.equal(result.code, 1, `${command}: ${task}`);
       assert.equal(result.stderr.split('\n')[0], '任务名不能包含空格、引号或斜杠，最长 40 个字');
     }
@@ -1746,7 +1771,7 @@ test('invalid task names are rejected by all task commands', async (t) => {
   assert.equal(fs.existsSync(f.runs), false);
   // OS argv cannot contain NUL; exercise the same main validation in a VM.
   const source = fs.readFileSync(script, 'utf8');
-  const check = source.slice(source.indexOf('  if (!task || task.startsWith'), source.indexOf("  if (['ask', 'answer'", source.indexOf('async function main')));
+  const check = source.slice(source.indexOf('  if (!task || task.startsWith'), source.indexOf("\n  }", source.indexOf("  if (!task || task.startsWith")) + 4);
   assert.throws(() => vm.runInNewContext(check, { task: '含\0字符' }), /任务名不能包含空格/);
 });
 
@@ -1819,7 +1844,7 @@ for (const command of ['start', 'send', 'resume']) test(`${command}: supervisor 
   assert.equal(alive(pid), true);
   await until(() => f.state().status === 'completed');
   assert.match(fs.readFileSync(f.state().turns.at(-1).files.events, 'utf8'), /turn.completed/);
-  assert.match(f.feed(), /✅ task 本轮完成/);
+  assert.match(f.feed(), /📦 task 已交付，待验收/);
 });
 
 for (const command of ['start', 'send', 'resume', 'watch']) test(`${command}: watch-min expires with code 8 and exact final line`, async (t) => {
@@ -2363,12 +2388,12 @@ test('DSH: default launch, task patch, stdin protocol and no Codex catalog or te
   assert.equal(call.patch, '- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: "deepseek-flash"\n    reasoningEffort: "high"\n- id: bash-sandbox\n  config:\n    timeoutMs: 1800000\n');
   assert.equal(fs.readFileSync(patch, 'utf8'), call.patch);
   assert.ok(call.prompt.startsWith('DSH brief\n全文保留\n\n---'));
-  for (const text of [' ask task', ' inbox task', 'progress.log', 'decisions.md', '我自己做的决定']) assert.ok(call.prompt.includes(text));
+  for (const text of [' ask task', ' inbox task', 'progress.log', 'decisions.md', '本轮协作手册']) assert.ok(call.prompt.includes(text));
   assert.doesNotMatch(call.prompt, /terra|spawn_agent|computer use/);
   assert.match(f.feed(), /DSH · deepseek-flash · high/);
   assert.equal(f.agent().label, 'DSH：task（deepseek-flash · 高档推理）');
   assert.equal(f.agent().state, 'completed');
-  assert.match(result.stdout, /✅ task 本轮完成/);
+  assert.match(result.stdout, /📦 task 已交付，待验收/);
   assert.match(result.stdout, /--- DSH 回复 ---\n假 DSH 回复：任务完成。\n第二行完整保留。/);
   assert.equal(fs.readFileSync(s.turns[0].files.last, 'utf8'), '假 DSH 回复：任务完成。\n第二行完整保留。\n我自己做的决定：无');
   const status = await f.run(['status', 'task']);
@@ -2612,7 +2637,7 @@ function agyModelCalls(f) {
 function assertAgyOrchestratorProtocol(prompt, dir) {
   assert.doesNotMatch(prompt, /也不要派生子 Agent|不要派生子代理（browser_subagent/);
   assert.ok(prompt.includes('- 不要使用 agent-foreman 技能，不要再启动 codex。\n'));
-  assert.ok(prompt.includes(`- 可以按需要派子代理（define_subagent、invoke_subagent 等）并行做，一两步就能做完的活自己做。派子代理时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分和要交回的东西；要求它每完成一步向 ${path.join(dir, 'progress.log')} 追加一行「时间 子代理名 步骤 结果」，只在工作目录内写文件，遇到要确认的问题交回给你、不要用 ask_question，并交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；它做的决定要并入你最终回复的「我自己做的决定」，注明来自哪个子代理。`));
+  assert.ok(prompt.includes(`- 可以按需要派子代理（define_subagent、invoke_subagent 等）并行做，一两步就能做完的活自己做。派子代理时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分和要交回的东西；要求它每完成一步向 ${path.join(dir, 'progress.log')} 追加一行「时间 子代理名 步骤 结果」，只在工作目录内写文件，遇到要确认的问题交回给你、不要用 ask_question，并交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；交付时注明子任务中影响目标的取舍、风险和来源。`));
 }
 
 function assertAgyNoSubagentsProtocol(prompt) {
@@ -2825,7 +2850,7 @@ for (const scenario of ['empty', 'no-newline']) test(`Antigravity: ${scenario} r
   assert.equal(result.code, 0, result.stderr);
   const reply = fs.readFileSync(f.state().turns[0].files.last, 'utf8');
   assert.equal(reply, scenario === 'empty' ? '（Antigravity 没有给出文字回复）' : '假 Antigravity 回复：任务完成。\n第二行完整保留。\n我自己做的决定：无');
-  assert.equal(/缺少「我自己做的决定」/.test(f.feed()), scenario === 'empty');
+  assert.doesNotMatch(f.feed(), /缺少「我自己做的决定」/);
 });
 
 test('Antigravity: malformed function call with response completes without retry and preserves the reply', async (t) => {
@@ -2847,8 +2872,8 @@ test('Antigravity: malformed function call with response completes without retry
   const warning = '⚠ task Antigravity 回复末尾的工具调用格式出错，已收下它写好的回复按完成处理；如果回复显示还没做完，用 send 让它接着做';
   const feed = f.feed();
   assert.ok(feed.includes(warning));
-  assert.match(feed, /✅ task 本轮完成/);
-  assert.ok(feed.indexOf(warning) < feed.indexOf('✅ task'));
+  assert.match(feed, /📦 task 已交付，待验收/);
+  assert.ok(feed.indexOf(warning) < feed.indexOf('📦 task'));
   assert.ok(feed.includes(response));
   assert.ok(result.stdout.includes(response));
   assert.doesNotMatch(feed, /次重试|❌/);
@@ -2870,7 +2895,7 @@ for (const response of ['', ' \n\t']) test(`Antigravity: malformed function call
   assert.match(f.calls()[1].prompt, /不要重做已经完成的部分/);
   assert.equal((f.feed().match(/第 1\/1 次重试/g) || []).length, 1);
   assert.doesNotMatch(f.feed(), /已收下它写好的回复/);
-  assert.match(f.feed(), /✅ task 本轮完成（第 2 轮/);
+  assert.match(f.feed(), /📦 task 已交付，待验收（第 2 轮/);
 });
 
 test('Antigravity: other fatal result with response still fails and publishes the reply', async (t) => {
@@ -2887,7 +2912,7 @@ test('Antigravity: other fatal result with response still fails and publishes th
   assert.match(f.feed(), /❌ task 失败：unknown error/);
   assert.ok(f.feed().includes(response));
   assert.ok(result.stdout.includes(response));
-  assert.doesNotMatch(f.feed(), /已收下它写好的回复|✅|次重试/);
+  assert.doesNotMatch(f.feed(), /已收下它写好的回复|📦|次重试/);
   assert.equal(f.calls().length, 1);
 });
 
@@ -2898,7 +2923,7 @@ test('Antigravity: quota takes precedence over malformed function call with resp
   assert.equal(f.state().turns[0].result, 'fatal');
   assert.match(f.state().error, /^Antigravity 额度用完/);
   assert.match(f.feed(), /假 Antigravity 回复：任务完成/);
-  assert.doesNotMatch(f.feed(), /已收下它写好的回复|✅|次重试/);
+  assert.doesNotMatch(f.feed(), /已收下它写好的回复|📦|次重试/);
   assert.equal(f.calls().length, 1);
 });
 
@@ -2914,7 +2939,7 @@ for (const [status, flags, code] of [
   assert.equal(turn.result, status);
   assert.equal(turn.error, `${status} (watchdog)`);
   assert.equal(fs.readFileSync(turn.files.last, 'utf8'), f.env.FAKE_AGY_RESPONSE);
-  assert.doesNotMatch(f.feed(), /已收下它写好的回复|✅|次重试/);
+  assert.doesNotMatch(f.feed(), /已收下它写好的回复|📦|次重试/);
   assert.equal(f.calls().length, 1);
 });
 
@@ -3309,7 +3334,8 @@ for (const recovery of ['during supervision', 'during finalization']) {
     fs.chmodSync(feed, 0o400);
     fs.chmodSync(dir, 0o500);
     try {
-      assert.throws(() => fs.writeFileSync(path.join(dir, 'state.json.tmp'), ''), { code: 'EACCES' });
+      // The supervisor may already have opened state.json.tmp. Probe a fresh name.
+      assert.throws(() => fs.writeFileSync(path.join(dir, 'permission-probe.tmp'), ''), { code: 'EACCES' });
       assert.throws(() => fs.appendFileSync(feed, ''), { code: 'EACCES' });
       await sleep(1200); // Several event, poll and mailbox saves must all survive.
       assert.equal(alive(supervisor), true);
@@ -3340,7 +3366,7 @@ for (const recovery of ['during supervision', 'during finalization']) {
     assert.equal(state.turns[0].result, 'completed');
     assert.equal((f.feed().match(/状态写不进磁盘（EACCES）/g) || []).length, 1);
     assert.equal((f.feed().match(/状态已补写/g) || []).length, 1);
-    assert.equal((f.feed().match(/✅ task 本轮完成/g) || []).length, 1);
+    assert.equal((f.feed().match(/📦 task 已交付，待验收/g) || []).length, 1);
     assert.doesNotMatch(JSON.stringify(state), /EACCES|feedCode|noticeAt/);
   });
 }
@@ -3535,7 +3561,7 @@ test('guide subcommand prints skill docs on demand and rejects unknown topics', 
   assert.ok(brief.stdout.length > 0);
   const ref = await f.run(['guide', 'reference']);
   assert.equal(ref.code, 0, ref.stderr);
-  assert.match(ref.stdout, /# 派活监工参考/);
+  assert.match(ref.stdout, /# 派活协作参考/);
   const invalid = await f.run(['guide', 'unknown-topic']);
   assert.equal(invalid.code, 1);
 });

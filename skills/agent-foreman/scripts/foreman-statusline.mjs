@@ -72,15 +72,24 @@ function taskLines(limit = 4, panel = false) {
         : (alive && !['running', 'waiting-retry', 'new'].includes(state.status))) continue;
       const lastTurn = Array.isArray(state.turns) ? state.turns.at(-1) : undefined;
       const started = timestamp(state.runStartedAt, timestamp(lastTurn?.startedAt, timestamp(state.createdAt, now)));
-      tasks.push({ state, done, alive, ended, name: entry.name, started });
+      let verdict;
+      if (state.status === 'completed' && Number.isSafeInteger(lastTurn?.n)) {
+        try {
+          const review = JSON.parse(fs.readFileSync(path.join(RUNS, entry.name, 'reviews', `turn-${lastTurn.n}.json`), 'utf8'));
+          if (review.round === lastTurn.n) verdict = review.verdict;
+        } catch { /* No review yet. */ }
+      }
+      tasks.push({ state, verdict, done, alive, ended, name: entry.name, started });
     } catch { /* A missing or partially written state must not hide other tasks. */ }
   }
   // Unfinished tasks first (oldest first), then the most recently ended, so the line cap never hides a live problem.
   tasks.sort((a, b) => a.done - b.done || (a.done ? b.ended - a.ended : a.started - b.started) || a.name.localeCompare(b.name));
-  const lines = tasks.slice(0, limit).map(({ state, done, alive, ended, name, started }) => {
+  const lines = tasks.slice(0, limit).map(({ state, verdict, done, alive, ended, name, started }) => {
     let status;
     if (done) {
-      const labels = { completed: [32, '✅ 本轮完成'], failed: [31, '❌ 失败'],
+      const completed = verdict === 'accept' ? [32, '✅ 验收通过'] : verdict === 'rework' ? [33, '待返工']
+        : verdict === 'decision' ? [33, '待用户决策'] : [33, '📦 已交付，待验收'];
+      const labels = { completed, failed: [31, '❌ 失败'],
         timeout: [31, '⏱ 超时'], stopped: [2, '■ 已停止'] };
       status = color(...labels[state.status]);
     } else if (!alive) status = color(31, '❌ 监督进程已退出');

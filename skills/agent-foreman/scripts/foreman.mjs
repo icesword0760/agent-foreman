@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const SCRIPT = fileURLToPath(import.meta.url);
 const RUNS = path.resolve(process.env.FOREMAN_RUN_DIR || path.join(os.homedir(), '.claude', 'agent-foreman', 'runs'));
+const SKILL_DIR = path.resolve(path.dirname(SCRIPT), '..');
 const CONFIG = path.join(path.dirname(RUNS), 'config.json');
 const CODEX_BIN = process.env.CODEX_BIN || 'codex';
 const DSH_BIN = process.env.DSH_BIN || 'dsh';
@@ -177,6 +178,7 @@ const usage = `Usage:
   mt-foreman models [--model M] [--effort E] [--refresh-models]
   mt-foreman start  商城-购物车-01 --cd <dir> [--brief <file>] [options]
   mt-foreman send   商城-购物车-01 [--message <file>] [options] (resume is an alias)
+  mt-foreman review 商城-购物车-01 <round> accept|rework|decision [--message <file>]
   mt-foreman watch  商城-购物车-01
   mt-foreman status 商城-购物车-01
   mt-foreman stop   商城-购物车-01
@@ -184,7 +186,7 @@ const usage = `Usage:
   mt-foreman inbox  商城-购物车-01 (执行者)
   mt-foreman answer 商城-购物车-01 [n] (监工; answer from stdin)
   mt-foreman note   商城-购物车-01 (监工; note from stdin)
-(在 Matou 托管终端中可直接使用 mt-foreman，与 node scripts/foreman.mjs 等价)
+(独立版使用 node scripts/foreman.mjs，码头内使用配套版本的 mt-foreman)
 Omit --brief / --message to read the prompt from stdin.
 会加载用户的 Codex 配置（MCP、插件、记忆等）。
 配置里有自定义指令文件时拒绝派活。
@@ -193,6 +195,7 @@ Exit code 8: 跟踪到期，任务继续运行。
 Options:
   默认值可写在 ${CONFIG}，命令行参数优先。
   FOREMAN_RUN_DIR overrides ~/.claude/agent-foreman/runs for all commands.
+  --transcript <file> (start only, optional original conversation)
   --agent codex|dsh|agy (codex; start). DSH_BIN / AGY_BIN override dsh / agy from PATH.
   agy defaults: --model gemini-pro-orchestrator (fixed; no effort levels).
   --model hydrogen|argon|carbon|neon|flash picks the newest at --effort low|medium|high|xhigh (high).
@@ -209,6 +212,12 @@ Options:
 
 function parseArgs(argv) {
   const [cmd] = argv;
+  if (cmd === 'review') {
+    const [, task, round, verdict, flag, file] = argv;
+    if (!/^[1-9]\d*$/.test(round) || !Object.hasOwn(reviewLabels, verdict)
+      || !(argv.length === 4 || (argv.length === 6 && flag === '--message' && file))) throw new Error(usage);
+    return { cmd, task, opts: { round: Number(round), verdict, message: file } };
+  }
   if (cmd === 'guide') {
     const topic = argv[1];
     if (argv.length > 2 || (topic != null && !['brief', 'parallel', 'reference'].includes(topic))) {
@@ -235,6 +244,11 @@ function parseArgs(argv) {
       case '--wait-min': opts.waitMin = Number(next()); break;
       case '--ask-wait-min': opts.askWaitMin = Number(next()); break;
       case '--cd': opts.cd = path.resolve(next()); break;
+      case '--transcript':
+        if (cmd !== 'start') throw new Error(usage);
+        opts.transcript = path.resolve(next());
+        if (!fs.statSync(opts.transcript).isFile()) throw new Error('原始记录必须是文件');
+        break;
       case '--brief': opts.brief = path.resolve(next()); break;
       case '--message': opts.message = path.resolve(next()); break;
       case '--agent': opts.agent = next(); break;
@@ -320,7 +334,7 @@ function writeAgentStatus(state) {
         break;
       }
       case 'waiting-retry': status = 'waiting'; break;
-      case 'completed': status = 'completed'; detail = '本轮完成'; break;
+      case 'completed': status = 'completed'; detail = '已交付，待验收'; break;
       case 'stopped': status = 'stopped'; detail = '已手动停止'; break;
       case 'failed': status = 'error'; detail = state.error; break;
       case 'timeout': status = 'error'; detail = '本轮超时'; break;
@@ -526,11 +540,38 @@ function agyActivity(ev) {
   if (name === 'search_web') return `搜索 ${short(params.query || params.Query, 32)}`;
   return `调用工具 ${short(name, 30)}`;
 }
+const reviewLabels = { accept: '验收通过', rework: '待返工', decision: '待用户决策' };
+function readReview(task, round) {
+  if (!Number.isSafeInteger(round)) return null;
+  const review = readJSON(mailPath(task, 'reviews', 'turn-' + round));
+  return review?.round === round && Object.hasOwn(reviewLabels, review.verdict) ? review : null;
+}
+
+async function reviewTurn(task, opts) {
+  const { round, verdict } = opts;
+  const text = (await readPrompt(opts.message)).trim();
+  if (!text) throw new Error('请写明验收依据或待决问题');
+  loadState(task);
+  return mailLock(task, () => {
+    const state = loadState(task);
+    if (state.status !== 'completed' || state.turns.at(-1)?.n !== round)
+      throw new Error('请核对最新已交付轮次，不能验收运行中、失败或过期的交付');
+    const existing = readReview(task, round);
+    if (existing && existing.verdict !== 'decision') throw new Error('该轮已有验收结论');
+    atomicJSON(mailPath(task, 'reviews', 'turn-' + round), { round, verdict, text, createdAt: now() });
+    console.log(`第 ${round} 轮 · ${reviewLabels[verdict]}
+${text}`);
+    return 0;
+  });
+}
+
 function finalText(state) {
   const task = state.task;
   const last = state.turns.at(-1);
   let text;
-  if (state.status === 'completed') text = `✅ ${task} 本轮完成（第 ${last.n} 轮，用时 ${duration(Date.parse(last.endedAt) - Date.parse(last.startedAt))}）`;
+  const review = state.status === 'completed' && readReview(task, last?.n);
+  if (review) text = `${task} 第 ${review.round} 轮 · ${reviewLabels[review.verdict]}\n${review.text}`;
+  else if (state.status === 'completed') text = `📦 ${task} 已交付，待验收（第 ${last.n} 轮，用时 ${duration(Date.parse(last.endedAt) - Date.parse(last.startedAt))}）`;
   else if (state.status === 'stopped') text = `■ ${task} 已手动停止`;
   else if (state.status === 'timeout') text = `⏱ ${task} 超时停下，等待处理（不算失败；用 send 让它从断点接着做）`;
   else text = `❌ ${task} 失败：${short(state.error, 1000)}`;
@@ -657,8 +698,28 @@ function peerDispatchInstructions(state, peers) {
   }).join('\n');
 }
 
+function handbook() {
+  const roles = process.env.MATOU_FOREMAN_ROLES_FILE;
+  const dir = roles && path.basename(roles) === 'dispatch-roles.json' ? path.dirname(roles) : null;
+  const file = dir ? path.join(dir, 'dispatch-handbook.md') : path.join(path.dirname(RUNS), 'handbook.md');
+  try {
+    const text = fs.readFileSync(file, 'utf8');
+    if (!text.trim()) throw new Error(`协作手册为空：${file}`);
+    return text;
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    return fs.readFileSync(path.join(SKILL_DIR, 'handbook.md'), 'utf8');
+  }
+}
+
 // Appended to every prompt so each brief does not have to restate the run protocol.
-function protocolFooter(state) {
+function protocolFooter(state, review) {
+  const rules = handbook();
+  const revision = createHash('sha256').update(rules).digest('hex');
+  if (state.turns.length && revision !== state.handbookRevision)
+    feed(state, `协作手册已更新，本轮起使用以下全文：\n${rules}`);
+  state.handbookRevision = revision;
+  const transcript = state.ownerSession?.transcriptPath || state.transcriptPath;
   const dir = runDir(state.task);
   const progress = path.join(dir, 'progress.log');
   const isAgyOrchestrator = state.agent === 'agy' && /orchestrator/i.test(state.options.model ?? '');
@@ -673,9 +734,12 @@ function protocolFooter(state) {
   return `
 
 ---
-## 运行约定（由监督脚本附加）
-- 你是执行者，负责把本任务交代的目标落地。创意方向、产品取舍和审美以交代为准；交代没写到、又会影响用户看到的结果或产品走向的地方，先提问，不要自行发挥。
-- 交代没提到、做的过程中却发现必须新加存储、依赖或抽象，改核心结构或接口，或者做不可逆的迁移时，先提问：说明为什么需要、有没有更简单的做法，得到回答再动手。
+## 本轮协作手册（替换之前的手册）
+${rules}
+
+## 运行约定
+- 你是协作者。本轮为${state.threadId ? '续做，沿用已确认的任务决定' : '新会话首次开工'}。手册不改变用户授权、项目限制和任务目标。
+${review ? `- 上轮验收反馈（${reviewLabels[review.verdict]}）：${review.text}\n` : ''}${transcript ? `- 发起会话原始记录：${transcript}。按需核对用户原话，无须通读，已否决的想法不算结论。\n` : ''}- 付费、对外发送、发布、删除数据或不可逆操作须先得到用户授权。
 - ${dispatchRule}
 - 需要的工具（如某个 MCP 服务）一开始没出现时，先等 30 秒再查一次，仍然没有才算没有；不要一看不到就下结论或改用别的办法。
 - 只在工作目录 ${state.options.cd} 内写文件${state.options.addDirs.length ? `（另允许：${state.options.addDirs.join('、')}）` : ''}；不要修改其他位置，不要执行 git push；只有交代书明确要求时才 git commit，并且只提交到交代书指定的分支。
@@ -683,14 +747,14 @@ function protocolFooter(state) {
   FOREMAN_RUN_DIR="${RUNS}" node "${SCRIPT}" ask ${shellTask(state.task)} <<'EOF'
   问题：写清背景、可选做法，以及你倾向哪一种、为什么
   EOF
-  它会等待回答，最长 ${askWaitMin} 分钟。拿到回答后按回答继续；等不到回答时按命令打印的说明处理。
+  它会等待回答，最长 ${askWaitMin} 分钟。收到答复后按协作手册核对；等不到回答时按命令打印的说明处理。
 - 不影响继续工作的问题，在同一命令后加 --no-wait，写明你先按哪种做法进行，然后继续工作。
-- 每完成一个步骤，运行 FOREMAN_RUN_DIR="${RUNS}" node "${SCRIPT}" inbox ${shellTask(state.task)}，查看有没有新的回答或留言，有就照办。
+- 每完成一个步骤，运行 FOREMAN_RUN_DIR="${RUNS}" node "${SCRIPT}" inbox ${shellTask(state.task)}，查看有没有新的回答或留言，结合目标核对。
 - 进度：每完成一个步骤，向 ${progress} 追加一行「时间 步骤 结果」。
 - 长命令（安装、渲染、录屏等超过 1 分钟的命令）把输出 tee 到 ${path.join(dir, 'logs')}/ 下的日志文件，例如 \`cmd 2>&1 | tee ${path.join(dir, 'logs')}/render.log\`。
 - 自己做的取舍随时追加到 ${path.join(dir, 'decisions.md')}，每条写清决定和理由。
-- 到达交代中写明的关卡时停下。最终回复依次写：完成了什么、产物路径、自检结果、「我自己做的决定」（逐条列出，没有就写「无」）、未解决的问题。不要越过关卡继续做。${peers.length || !['dsh', 'agy'].includes(state.agent) ? `
-- 派任何子代理（${peers.length ? 'Foreman 子任务或允许的内部子代理' : 'DSH 子任务、spawn_agent 子代理'}）时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分：写清原因、方案（改哪些地方、用什么做法）和已定的决定，具体怎么写由它定，只有你已确切知道做法时才写到步骤；方案要先调研才定得下来的，先让它只交调研结果和方案建议，你定了再让它做；要求它交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；它做的决定要并入你最终回复的「我自己做的决定」，注明来自哪个子代理。` : ''}${peerDispatchInstructions(state, peers)}${legacyDsh ? `
+- 到达交代中写明的关卡时停下。按本轮手册交付。${peers.length || !['dsh', 'agy'].includes(state.agent) ? `
+- 派任何子代理（${peers.length ? 'Foreman 子任务或允许的内部子代理' : 'DSH 子任务、spawn_agent 子代理'}）时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分：写清原因、方案（改哪些地方、用什么做法）和已定的决定，具体怎么写由它定，只有你已确切知道做法时才写到步骤；方案要先调研才定得下来的，先让它只交调研结果和方案建议，你定了再让它做；要求它交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；交付时注明子任务中影响目标的取舍、风险和来源。` : ''}${peerDispatchInstructions(state, peers)}${legacyDsh ? `
 前端 UI 设计的部分（页面和组件的视觉设计、布局、样式、交互外观，以及把它们实现成前端界面代码）交给 DSH 子代理：运行下面的命令派活（命令超时设为 10 分钟；它跟踪满 29 分钟会以退出码 8 交回，按最后一行的命令继续跟踪；退出码 7 表示它在提问，按提示回答后继续跟踪）：
   FOREMAN_RUN_DIR="${RUNS}" node "${SCRIPT}" start ${shellTask(state.task)}-界面-01 --agent dsh --cd <工作目录> <<'EOF'
   交代：用户要什么、已定的设计决定（配色、字号、间距、文案原文等）、要改哪些文件、不能碰什么、做完交回什么（截图或样稿路径）
@@ -700,7 +764,7 @@ function protocolFooter(state) {
 - 工作目录（也就是当前目录）是 ${state.options.cd}，交代里的相对路径都按它算；运行目录 ${dir} 只用来写进度、日志和决定清单。
 - 提问一律用上面的 ask 命令，不要用 ask_question 工具：这里没有人能在界面上回答它。
 - ask 命令会一直等到有回答，最长 ${askWaitMin} 分钟。它如果被转到后台运行，用 command_status 等它结束、拿到输出里的回答后再继续，不要没等到就往下做。
-${isAgyOrchestrator ? `- 可以按需要派子代理（define_subagent、invoke_subagent 等）并行做，一两步就能做完的活自己做。派子代理时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分和要交回的东西；要求它每完成一步向 ${progress} 追加一行「时间 子代理名 步骤 结果」，只在工作目录内写文件，遇到要确认的问题交回给你、不要用 ask_question，并交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；它做的决定要并入你最终回复的「我自己做的决定」，注明来自哪个子代理。` : peers.length
+${isAgyOrchestrator ? `- 可以按需要派子代理（define_subagent、invoke_subagent 等）并行做，一两步就能做完的活自己做。派子代理时，防止意图在转述中丢失：交代开头写明「先读完原始交代 ${dir}/run-*.prompt.md（按序号全部读完），其中的用户意图、已定的决定和范围同样约束你」，再写这次交给它的具体部分和要交回的东西；要求它每完成一步向 ${progress} 追加一行「时间 子代理名 步骤 结果」，只在工作目录内写文件，遇到要确认的问题交回给你、不要用 ask_question，并交回自己做的决定。它交回后，你先对照原始交代里的用户意图检查有没有偏，再整合；交付时注明子任务中影响目标的取舍、风险和来源。` : peers.length
     ? '- Antigravity 的内部子代理（browser_subagent、invoke_subagent、define_subagent 等）禁用。外部协作使用上面的 Foreman 命令。'
     : '- 不要派生子代理（browser_subagent、invoke_subagent、define_subagent 等），全部自己做。'}` : ''}`;
 
@@ -1023,7 +1087,7 @@ function outOfScope(before, after, state) {
 }
 
 // One codex invocation. Resolves to { status: completed|stalled|timeout|retryable|fatal, error }.
-function runTurn(state, prompt) {
+function runTurn(state, prompt, review) {
   const isDsh = state.agent === 'dsh';
   const isAgy = state.agent === 'agy';
   const n = state.turns.length + 1;
@@ -1034,7 +1098,7 @@ function runTurn(state, prompt) {
     stderr: path.join(dir, `turn-${n}.stderr.log`),
     last: path.join(dir, `turn-${n}.last.txt`),
   };
-  const fullPrompt = prompt + protocolFooter(state);
+  const fullPrompt = prompt + protocolFooter(state, review);
   fs.writeFileSync(files.prompt, fullPrompt);
   const resume = Boolean(state.threadId);
   const turn = { n, resume, startedAt: now(), files };
@@ -1288,11 +1352,6 @@ function runTurn(state, prompt) {
             error: (dshUnexpected ? `DSH 异常退出（未收到 final，exit ${code ?? signal}）：${msg}` : msg).slice(0, 1000) };
         }
       }
-      if (result.status === 'completed') {
-        let reply = '';
-        try { reply = fs.readFileSync(files.last, 'utf8'); } catch {}
-        if (!reply.includes('我自己做的决定')) feed(state, `⚠ ${state.task} 的回复缺少「我自己做的决定」`);
-      }
       turn.result = result.status;
       if (result.error) turn.error = result.error;
       const stray = gitBefore ? outOfScope(gitBefore, gitChanges(state.options.gitRoot), state) : [];
@@ -1306,11 +1365,12 @@ function runTurn(state, prompt) {
 }
 
 async function runWithRetries(state, prompt) {
+  const review = readReview(state.task, state.turns.at(-1)?.n);
   const o = state.options;
   for (let attempt = 0; ; attempt++) {
     const turnPrompt = attempt === 0 ? prompt
       : `上一轮因连接中断或超时没有完成。请先检查工作目录和 progress.log 的现状，不要重做已经完成的部分，然后继续完成下面这条要求：\n\n${prompt}`;
-    const result = await runTurn(state, turnPrompt);
+    const result = await runTurn(state, turnPrompt, review);
     if (result.status === 'completed') return finish(state, 'completed', 0);
     if (result.status === 'fatal') return finish(state, 'failed', 2, result.error);
     if (result.status === 'timeout') return finish(state, 'timeout', 4, result.error);
@@ -1401,8 +1461,7 @@ function ensureOpen(task) {
 }
 function waitTimeout(m) {
   return `等了 ${m} 分钟没有收到回答。
-- 如果这个问题涉及产品范围、用户能看到的取舍、删除数据或其他不可逆的操作：现在停下，不要自己决定。在最终回复里列出这个问题，然后结束本轮。
-- 其他问题：按你提问时写的倾向做法继续，并把它写进「我自己做的决定」。之后每完成一个步骤运行 inbox，迟到的回答仍会送到。`;
+需要授权的操作请停下等待，其他问题按本轮协作手册处理。用 inbox 查看迟到的回答。`;
 }
 async function mailboxCommand(cmd, task, opts) {
   loadState(task);
@@ -1422,7 +1481,7 @@ async function mailboxCommand(cmd, task, opts) {
     return 0;
   });
   ensureOpen(task);
-  const text = await readPrompt();
+  const text = await readPrompt(opts.message);
   const entry = await mailLock(task, () => {
     const state = ensureOpen(task);
     if (cmd === 'answer') {
@@ -1590,15 +1649,15 @@ async function main() {
     return 0;
   }
   if (cmd === 'guide') {
-    const skillDir = path.resolve(path.dirname(SCRIPT), '..');
     const files = {
       brief: 'brief-template.md',
       parallel: 'parallel.md',
       reference: 'reference.md',
     };
     const file = task ? files[task] : 'SKILL.md';
-    let content = fs.readFileSync(path.join(skillDir, file), 'utf8');
+    let content = fs.readFileSync(path.join(SKILL_DIR, file), 'utf8');
     if (!task) {
+      content += `\n## 当前协作手册\n\n${handbook()}\n`;
       const legacyAgent = readDefaultsConfig().defaults.agent;
       const roles = readMatouRolesConfig(legacyAgent);
       if (roles) {
@@ -1609,10 +1668,11 @@ async function main() {
     process.stdout.write(content);
     return 0;
   }
-  if (!['start', 'send', 'resume', 'watch', 'status', 'stop', 'ask', 'answer', 'note', 'inbox', '_supervise', '_detach'].includes(cmd) || task == null) throw new Error(usage);
+  if (!['review', 'start', 'send', 'resume', 'watch', 'status', 'stop', 'ask', 'answer', 'note', 'inbox', '_supervise', '_detach'].includes(cmd) || task == null) throw new Error(usage);
   if (!task || task.startsWith('.') || /[\s\p{White_Space}'"`/\\\0]/u.test(task) || Array.from(task).length > 40) {
     throw new Error('任务名不能包含空格、引号或斜杠，最长 40 个字');
   }
+  if (cmd === 'review') return reviewTurn(task, opts);
   if (['ask', 'answer', 'note', 'inbox'].includes(cmd)) return mailboxCommand(cmd, task, opts);
   if (cmd === 'watch') return watch(task, undefined, opts.watchMin);
   if (cmd === '_detach') return detachSupervisor(task);
@@ -1639,7 +1699,7 @@ async function main() {
     const last = s.turns.at(-1);
     let lastMsg = '';
     try { lastMsg = fs.readFileSync(last.files.last, 'utf8').slice(0, 2000); } catch { /* none yet */ }
-    console.log(JSON.stringify({ task, agent: s.agent || 'codex', model: s.options.model, effort: displayEffort(s), status: s.status, alive: pidAlive(s.pid), idleSeconds: idle, threadId: s.threadId, turns: s.turns.map((t) => ({ n: t.n, result: t.result ?? 'running', error: t.error })), error: s.error }, null, 2));
+    console.log(JSON.stringify({ task, agent: s.agent || 'codex', model: s.options.model, effort: displayEffort(s), status: s.status, review: s.status === 'completed' ? readReview(task, last?.n) ?? { verdict: 'pending' } : undefined, alive: pidAlive(s.pid), idleSeconds: idle, threadId: s.threadId, turns: s.turns.map((t) => ({ n: t.n, result: t.result ?? 'running', error: t.error })), error: s.error }, null, 2));
     if (lastMsg) console.log(`\n--- last message ---\n${lastMsg}`);
     return 0;
   }
@@ -1691,10 +1751,11 @@ async function main() {
     if (!opts.cd) throw new Error(usage);
     if (!fs.existsSync(opts.cd) || !fs.statSync(opts.cd).isDirectory()) throw new Error(`Work dir does not exist: ${opts.cd}`);
     if (fs.existsSync(statePath(task))) throw new Error(`Task ${task} already exists; use resume or pick a new name.`);
-    const { brief, message, speed, agent: _agent, ...rest } = opts;
+    const { brief, message, speed, transcript, agent: _agent, ...rest } = opts;
     state = { task, agent, createdAt: now(), status: 'new', threadId: null, pid: null, turns: [], options: {
       ...configuredDefaults(configDefaults, agent, [], roles), fullAccess: true, ...rest,
     } };
+    if (transcript) state.transcriptPath = transcript;
     if (!roles) state.options.allowDshSubDispatch = true;
     if (agent === 'codex' && speed != null) state.options.speedOverride = speed;
     try { state.options.gitRoot = execFileSync('git', ['-C', opts.cd, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { state.options.gitRoot = null; }

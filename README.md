@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Turn specialized coding AIs into one coordinated team — let any AI direct Codex, DSH &amp; Antigravity like a foreman</strong><br>
-  The lead writes a structured brief, dispatches execution, watches live events and network activity, answers mid-task questions, and accepts work by inspecting real output and a decision log.
+  The lead and collaborator agree on goals, discuss evidence, and review the actual deliverable before accepting it.
 </p>
 
 <p align="center">
@@ -14,7 +14,7 @@
 
 Every top coding AI is heavily specialized: some excel at product reasoning, architecture and acceptance, others grind through well-defined implementation fast and reliably, others shine at front-end UI aesthetics, and others bring strong creative brainstorming and cross-domain review. Calling `codex exec` or a thin skill directly feels like mailing a postcard: twenty minutes of silence with no clue whether it hung or is thinking, no way for the worker to ask a question mid-task, and a bare "done" with no record of what it decided on its own.
 
-**Agent Foreman** is a standalone MIT-licensed skill and supervisor script. **It is not locked to Claude Code**: Claude Code, Codex, DSH, Antigravity, or any shell-capable coding agent can act as the lead foreman, delegating work to the right specialist under live supervision, two-way Q&amp;A, and gated acceptance.
+**Agent Foreman** is an MIT-licensed skill and supervisor script. Claude Code, Codex, DSH, Antigravity, or any shell-capable coding agent can coordinate tasks, answer questions, and review the results.
 
 ## Default Roles &amp; Natural-Language Control
 
@@ -34,9 +34,9 @@ Works out of the box with sensible defaults, while letting you **change rules or
 
 - **Live event stream.** Every step the worker takes (commands, file edits, progress milestones) streams out as one-line events — asynchronously into `Monitor` (e.g., Claude Code) or via long-timeout shell commands in other agents.
 - **Traffic-aware stall detection &amp; retries.** Silence triggers a warning, then a same-session retry with backoff. On macOS, the supervisor checks network traffic via `nettop` so long silent generation is never mistaken for a hang.
-- **Exit-code-7 two-way intercom.** When the worker hits an ambiguity not covered by the brief, it pauses with exit code `7` and raises a question. The lead replies with `answer` (or asks you first), and can also send mid-run course corrections via `note`.
-- **5-slot brief template.** Goal, real usage scenario, developer intent, project intent, and acceptance criteria are required slots so execution never drifts from why the task exists.
-- **Gated acceptance &amp; decision confession list.** Rejects a bare "done". Every turn reports changed files, artifacts, self-checks, and **every decision the worker (or its sub-agents) made on its own** for line-by-line review.
+- **Two-way communication.** Collaborators can challenge the plan with evidence. A blocking question returns exit code `7`. The lead can reply with `answer`, provide updates with `note`, and involve the user only when a decision requires them.
+- **Shared handbook.** Copy the [default handbook](skills/agent-foreman/handbook.md) to `~/.claude/agent-foreman/handbook.md` to customize it across projects. Edits apply on the next turn. Move the file aside to restore the default. Run `guide` to see the active text.
+- **Delivery and review.** The collaborator reports artifacts, verification, tradeoffs, and gaps. The lead checks the result, fills verification gaps when possible, and leaves unverified outcomes pending. Recording a review makes no model call. Follow-up prompts include the handbook and feedback, which consume input tokens.
 - **Parallel work &amp; timeout-proof watching.** Includes git worktree/branch parallel guidance; the supervisor runs detached from the watcher, so a 29-minute watch timeout (exit code `8`) never kills the worker — just re-attach with `watch`.
 - **Persistent config &amp; live overrides.** Supports `~/.claude/agent-foreman/config.json` for default agent/model/effort/timeouts/retries, plus `MATOU_FOREMAN_ROLES_FILE` for per-agent roles, model/speed presets, and the sub-dispatch toggle.
 
@@ -44,7 +44,7 @@ Works out of the box with sensible defaults, while letting you **change rules or
 
 Agent Foreman is completely standalone and works in any terminal. When used inside the native [Matou](https://github.com/icesword0760/matou) terminal workbench:
 
-- **Zero-setup across all built-in agents:** `mt-foreman` (equivalent to `node <skill-dir>/scripts/foreman.mjs`) is automatically available to Claude Code, Codex, DSH, and Antigravity sessions.
+- **Native Matou command.** Matching versions of Matou provide `mt-foreman`. Editing or resetting the handbook in Matou settings leaves standalone preferences intact.
 - **Bottom-bar HUD:** Every dispatched task projects live into Matou's bottom `Agents` pill and hover card showing agent, task name, model, effort/speed tier, current step, and elapsed time.
 - **Visual Dispatch Settings:** Tweak global defaults, per-agent niches, independent model/effort/speed presets, and the sub-dispatch toggle in **Settings → Dispatch** with instant effect.
 
@@ -91,7 +91,8 @@ Commands in `skills/agent-foreman/scripts/foreman.mjs` (or `mt-foreman` inside M
 | Command | Purpose |
 |---|---|
 | `start <task> --cd <dir>` | Start a task; brief comes from stdin or `--brief <file>` (`--agent codex\|dsh\|agy`) |
-| `send <task>` | Continue in the same session (rework, next gate, user decision) |
+| `review <task> <round> accept/rework/decision` | Record acceptance, rework, or a pending user decision with reasons from stdin or `--message <file>` |
+| `send <task>` | Continue the session with the previous review attached |
 | `watch <task>` | Re-attach to the live event stream |
 | `answer <task> [n]` / `note <task>` | Answer an exit-code-7 question / leave a mid-run note |
 | `status <task>` / `stop <task>` | Inspect / stop and clean up |
@@ -120,3 +121,7 @@ Tests run against local mock `codex`, `dsh`, and `agy` executables with no netwo
 ## License
 
 MIT
+
+## Maintaining shared defaults
+
+Run `node tools/sync-matou.mjs ../matou` from the repository root to compare the handbook, brief template, and parallel guide. Add `--write` to copy those defaults from a Matou checkout. The commands, runtime logic, and skill entry points are maintained separately. Personal settings stay local.
