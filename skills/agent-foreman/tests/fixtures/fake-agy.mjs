@@ -17,6 +17,7 @@ if (argv[0] === 'models') {
   console.log(process.env.FAKE_AGY_MODELS || 'gemini-4-hydrogen-high\ngemini-4-hydrogen-xhigh\ngemini-4-hydrogen-medium\ngemini-4-hydrogen-low\ngemini-4-argon-high\ngemini-4-argon-medium\ngemini-4-argon-low\ngemini-4-carbon-low\ngemini-4-carbon-medium\ngemini-4-carbon-high\ngemini-4-carbon-xhigh\ngemini-pro-orchestrator\ngemini-pro-orchestrator-argon');
   process.exit(0);
 }
+process.stdin.setEncoding('utf8');
 let stdin = '';
 for await (const chunk of process.stdin) stdin += chunk;
 const prompt = argv[argv.indexOf('-p') + 1];

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 const dir = process.env.FAKE_CODEX_STATE_DIR;
 fs.mkdirSync(dir, { recursive: true });
+process.stdin.setEncoding('utf8');
 let prompt = '';
 for await (const chunk of process.stdin) prompt += chunk;
 const argv = process.argv.slice(2);
@@ -19,7 +20,9 @@ const countFile = path.join(dir, 'count');
 const count = Number(fs.existsSync(countFile) ? fs.readFileSync(countFile, 'utf8') : 0) + 1;
 fs.writeFileSync(countFile, String(count));
 const resume = argv.indexOf('resume');
-const thread = resume < 0 ? 'fake-thread-001' : argv[resume + 1];
+let threadAt = resume + 1;
+while (resume >= 0 && argv[threadAt] === '-i') threadAt += 2; // `resume -i <image> <thread>`
+const thread = resume < 0 ? 'fake-thread-001' : argv[threadAt];
 fs.appendFileSync(path.join(dir, 'calls.jsonl'), JSON.stringify({ argv, prompt, pid: process.pid, thread }) + '\n');
 const emit = (event) => console.log(JSON.stringify(event));
 const item = (type, data = {}, event = 'item.completed') => emit({ type: event, item: { type, ...data } });

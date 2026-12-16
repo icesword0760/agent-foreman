@@ -7,6 +7,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const script = path.join(repo, 'scripts/foreman.mjs');
@@ -1334,7 +1335,7 @@ test('ask timeout prints exact instructions and publishes event on short turns',
     assert.equal((await f.run(['watch', 'task'])).code, 0);
   }
   const expected = `等了 0.003 分钟没有收到回答。
-需要授权的操作请停下等待。其他问题按本轮「开工与沟通」处理，未明确时暂停相关工作并说明在等什么。用 inbox 查看迟到的回答。
+方向分歧、原意核对、要求升级给用户的问题，以及需要用户授权的操作：停下结束本轮，在交活报告里写明在等什么，不要按自己的倾向先做。其他不影响方向的小问题按提问时写的暂定做法继续，之后用 inbox 查看迟到的回答。
 `;
   assert.equal(fs.readFileSync(path.join(f.root, 'fake/answer.txt'), 'utf8'), expected);
   assert.match(f.feed(), /⏳ task #1 等了 0.003 分钟没有回答，Codex 按约定处理/);
@@ -1443,7 +1444,8 @@ test('review separates delivery from acceptance and sends feedback to the next r
   assert.ok(first.includes(transcript));
   assert.doesNotMatch(first, /do not inline this private text/);
   assert.match(first, /guide kickoff task 1/);
-  assert.doesNotMatch(first, /请升级给用户/);
+  // The kickoff rules stay behind the guide command instead of being inlined.
+  assert.doesNotMatch(first, /开工与意图核对/);
   const phase = async (topic, n) => (await f.run(['guide', topic, 'task', String(n)])).stdout;
   fs.writeFileSync(path.join(f.root, 'kickoff.md'), '开工先核对样本');
   assert.match(await phase('kickoff', 1), /请升级给用户/);
@@ -1482,11 +1484,230 @@ test('review separates delivery from acceptance and sends feedback to the next r
   assert.doesNotMatch(second, /专用交付清单/);
   assert.match(next.stdout, /交活报告可能漏填或留空：专用交付清单/);
   assert.doesNotMatch(next.stdout, /交代书可能漏填/);
-  assert.doesNotMatch(second, /开工前对齐/);
+  assert.doesNotMatch(second, /开工与意图核对/);
   assert.equal((await record(1, 'accept', '过期')).code, 1);
   assert.equal((await record(2, 'accept', '实机复核通过')).code, 0);
   assert.match((await f.run(['status','task'])).stdout, /实机复核通过/);
   assert.match((await f.run(['watch','task'])).stdout, /验收通过/);
+});
+
+const runner = (f) => `FOREMAN_RUN_DIR="${f.runs}" node "${script}"`;
+const jsonl = (rows) => rows.map((row) => JSON.stringify(row)).join('\n') + '\n';
+const escalationRule = '- 有分歧先用 ask 讨论，双方都以用户原始意图为准；发起方答复后仍有实质分歧，暂停争议项并在 ask 里标明「请升级给用户」。方向分歧、原意核对、升级给用户的问题和需要用户授权的操作，等不到答复就停下结束本轮并说明在等什么，不按自己的倾向先做。\n';
+// A task whose state only records the issuing conversation, enough for the read-only transcript command.
+function transcriptTask(f, content, name = 'owner.jsonl') {
+  const file = path.join(f.root, name);
+  if (content != null) fs.writeFileSync(file, content);
+  fs.mkdirSync(path.join(f.runs, 'task'), { recursive: true });
+  fs.writeFileSync(path.join(f.runs, 'task/state.json'), JSON.stringify({ task: 'task', status: 'completed', turns: [], options: {}, transcriptPath: file }));
+  return file;
+}
+
+test('transcript: worker footer points at the dialogue; output keeps user words and image paths, drops noise and secrets', async (t) => {
+  const f = fixture(t, 'ok');
+  const file = path.join(f.root, 'owner.jsonl');
+  fs.writeFileSync(file, jsonl([
+    { type: 'user', message: { role: 'user', content: [
+      { type: 'text', text: '<system-reminder>ignore me</system-reminder>' },
+      { type: 'image', source: { type: 'file', path: '/tmp/mock.png' } },
+      { type: 'text', text: '请严格按照这个 mockup 来做，不要擅自砍功能' },
+    ] } },
+    { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'thinking', thinking: 'internal thought' },
+      { type: 'tool_use', id: 't1', name: 'Read', input: { file_path: 'a.rs' } },
+      { type: 'text', text: '收到，我会先看 mockup 再派活。' },
+    ] } },
+    { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'huge 5MB file dump' }] } },
+    { type: 'user', isMeta: true, message: { role: 'user', content: 'meta noise' } },
+    { type: 'user', isSidechain: true, message: { role: 'user', content: 'sidechain noise' } },
+    { type: 'user', message: { role: 'user', content: '用 api_key=super-secret-123 和 Bearer abcdefghijklmnop1234 测试，token sk-abcdefghijklmnopqrstu' } },
+    { type: 'assistant', message: { role: 'assistant', content: '好的，已确认方案。' } },
+  ]));
+  assert.equal((await f.run(f.start(['--transcript', file]), '实现 mockup')).code, 0);
+  const prompt = f.calls()[0].prompt;
+  assert.ok(prompt.includes(`- 交代书是发起方的转述摘要，不是圣旨。实现、界面还原和方案取舍类任务，开工前先运行 \`${runner(f)} transcript task\` 扫一遍用户原话和主会话讨论脉络，再对照交代书；调研、只读审查等轻量任务按需查看（加 \`--last N\` 或 \`--all\` 调整范围；原始记录：${file}）。对话里中途被用户否掉的想法以用户后续确认为准。\n`));
+  assert.ok(prompt.includes(escalationRule));
+
+  const result = await f.run(['transcript', 'task']);
+  assert.equal(result.code, 0, result.stderr);
+  const out = result.stdout;
+  assert.ok(out.startsWith(`# 主会话原始对话脉络（任务：task）\n- 来源记录：${file}\n- 展示范围：全部 2 轮\n`), out);
+  assert.ok(out.includes(`\`${runner(f)} ask task\` 与发起方核对`));
+  assert.ok(out.includes('### 第 1 轮 · 用户原话\n[附图: /tmp/mock.png]\n请严格按照这个 mockup 来做，不要擅自砍功能\n\n**主会话回复：**\n收到，我会先看 mockup 再派活。\n'));
+  assert.ok(out.includes('### 第 2 轮 · 用户原话\n用 api_key=[REDACTED] 和 [REDACTED] 测试，token [REDACTED]\n'));
+  for (const hidden of ['super-secret-123', 'abcdefghijklmnop1234', 'huge 5MB file dump', 'internal thought', 'ignore me', 'meta noise', 'sidechain noise', 'a.rs']) {
+    assert.ok(!out.includes(hidden), hidden);
+  }
+  assert.doesNotMatch(out, /已跳过/);
+});
+
+test('transcript: reads Codex, DSH and Antigravity records and compacts long replies', async (t) => {
+  const f = fixture(t, 'ok');
+  const show = async () => {
+    const result = await f.run(['transcript', 'task']);
+    assert.equal(result.code, 0, result.stderr);
+    return result.stdout;
+  };
+  transcriptTask(f, jsonl([
+    { type: 'response_item', payload: { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'developer rules' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>cwd</environment_context>' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Codex 用户诉求' }, { type: 'input_image', image_url: 'data:image/png;base64,AAAA' }] } },
+    { type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: '{}' } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '先看代码' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '跑测试中' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '又一段播报' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已完成，结论在此' }] } },
+  ]));
+  const codex = await show();
+  assert.ok(codex.includes('### 第 1 轮 · 用户原话\nCodex 用户诉求\n[附图（内联图片）]\n'));
+  assert.ok(codex.includes('**主会话回复：**\n先看代码\n\n（中间省略 2 段过程播报）\n\n已完成，结论在此\n'));
+  assert.doesNotMatch(codex, /developer rules|environment_context|跑测试中|AAAA/);
+
+  transcriptTask(f, jsonl([
+    { type: 'user/message', data: { content: 'DSH 用户诉求' } },
+    { type: 'tool/call', data: { content: 'tool noise' } },
+    { type: 'assistant/message', data: { content: [{ type: 'text', text: 'DSH 回复' }] } },
+  ]));
+  const dsh = await show();
+  assert.ok(dsh.includes('### 第 1 轮 · 用户原话\nDSH 用户诉求\n\n**主会话回复：**\nDSH 回复\n'));
+  assert.doesNotMatch(dsh, /tool noise/);
+
+  transcriptTask(f, jsonl([
+    { type: 'USER_INPUT', content: 'Antigravity 用户诉求' },
+    { type: 'PLANNER_RESPONSE', content: 'Antigravity 回复' },
+    { source: 'USER_EXPLICIT', content: '第二个问题' },
+    { source: 'MODEL', content: '第二个回复' },
+  ]));
+  const agy = await show();
+  assert.ok(agy.includes('### 第 1 轮 · 用户原话\nAntigravity 用户诉求\n\n**主会话回复：**\nAntigravity 回复\n'));
+  assert.ok(agy.includes('### 第 2 轮 · 用户原话\n第二个问题\n\n**主会话回复：**\n第二个回复\n'));
+
+  const long = '长'.repeat(9000);
+  transcriptTask(f, jsonl([{ type: 'USER_INPUT', content: long }, { type: 'PLANNER_RESPONSE', content: '答'.repeat(3000) }]));
+  const capped = await show();
+  assert.ok(!capped.includes(long));
+  assert.ok(capped.includes(`${'长'.repeat(3999)}…${'长'.repeat(4000)}\n`));
+  assert.ok(capped.includes(`${'答'.repeat(1199)}…${'答'.repeat(1200)}\n`));
+
+  if (typeof zlib.zstdCompressSync === 'function') {
+    transcriptTask(f, zlib.zstdCompressSync(jsonl([{ type: 'user/message', data: { content: '压缩记录里的原话' } }])), 'owner.jsonl.zstd');
+    assert.ok((await show()).includes('压缩记录里的原话'));
+  }
+});
+
+test('transcript: default keeps turn 1 and the latest 12, --last and --all change scope, bad records are reported', async (t) => {
+  const f = fixture(t, 'ok');
+  const user = (text) => ({ type: 'USER_INPUT', content: text });
+  transcriptTask(f, jsonl(Array.from({ length: 20 }, (_, i) => [user(`用户诉求 ${i + 1}`), { type: 'PLANNER_RESPONSE', content: `回复 ${i + 1}` }]).flat()));
+  const show = async (...args) => (await f.run(['transcript', 'task', ...args])).stdout;
+  const recent = await show();
+  assert.ok(recent.includes('- 展示范围：第 1 轮 + 最近 12 轮（共 20 轮，查看全部请加 --all）\n'));
+  assert.ok(recent.includes(`……（已省略第 2–8 轮，共 7 轮；运行 \`${runner(f)} transcript task --all\` 可查看完整脉络）……\n\n### 第 9 轮`));
+  for (const n of [1, 9, 20]) assert.ok(recent.includes(`### 第 ${n} 轮 · 用户原话\n用户诉求 ${n}\n`), String(n));
+  assert.doesNotMatch(recent, /### 第 5 轮/);
+  const lastTwo = await show('--last', '2');
+  assert.ok(lastTwo.includes('- 展示范围：最近 2 轮（共 20 轮）\n'));
+  assert.doesNotMatch(lastTwo, /### 第 (1|18) 轮|已省略/);
+  assert.match(lastTwo, /### 第 19 轮[\s\S]*### 第 20 轮/);
+  assert.ok((await show('--last', '50')).includes('- 展示范围：全部 20 轮\n'));
+  const all = await show('--all');
+  assert.ok(all.includes('- 展示范围：全部 20 轮\n') && all.includes('### 第 5 轮'));
+  for (const bad of [['--last', '0'], ['--last'], ['--all', '--last', '2'], ['--recent']]) {
+    assert.equal((await f.run(['transcript', 'task', ...bad])).code, 1, bad.join(' '));
+  }
+
+  // A broken record in the middle is reported; a partial last line is a write in progress.
+  transcriptTask(f, `${JSON.stringify(user('第一轮'))}\n{"type":"USER_IN\n${JSON.stringify(user('第二轮'))}\n{"type":`);
+  const broken = await show();
+  assert.ok(broken.includes('- 注意：有 1 条记录过大或无法解析，已跳过，其中可能有用户原话（例如带多张截图的那一轮）。拿不准时用 ask 向发起方核对。\n'));
+  assert.ok(broken.includes('### 第 1 轮 · 用户原话\n第一轮\n\n第二轮\n'), 'consecutive user rows merge into one turn');
+
+  transcriptTask(f, jsonl([{ type: 'summary', summary: 'x' }]));
+  assert.ok((await show()).includes('- 未在记录中解析到用户对话轮次（可能为空会话或暂不支持的格式）。\n'));
+
+  transcriptTask(f, null, 'gone.jsonl');
+  const missingFile = await f.run(['transcript', 'task']);
+  assert.equal(missingFile.code, 1);
+  assert.match(missingFile.stderr, /无法读取主会话记录文件（不存在或不可读）：.*gone\.jsonl/);
+  const state = JSON.parse(fs.readFileSync(path.join(f.runs, 'task/state.json'), 'utf8'));
+  delete state.transcriptPath;
+  fs.writeFileSync(path.join(f.runs, 'task/state.json'), JSON.stringify(state));
+  const noPath = await f.run(['transcript', 'task']);
+  assert.equal(noPath.code, 1);
+  assert.match(noPath.stderr, /任务 task 没有关联的主会话记录路径/);
+});
+
+test('footer: escalation and stop-while-waiting rule is always present; transcript check only with a path', async (t) => {
+  const f = fixture(t, 'ok');
+  assert.equal((await f.run(f.start(), 'no transcript')).code, 0);
+  const prompt = f.calls()[0].prompt;
+  assert.ok(prompt.includes('- 你是协作者，与发起方是并肩同事，共同对用户的原始意图负责。本轮为新会话首次开工。'));
+  assert.ok(prompt.includes(`guide kickoff task 1，按本轮「开工与沟通」处理对齐、提问和分歧。需提问或提出异议用下方 ask。\n${escalationRule}- 付费、对外发送`));
+  assert.ok(prompt.includes('- 不影响方向的小问题可以加 --no-wait，边做边等。\n'));
+  assert.doesNotMatch(prompt, /交代书是发起方的转述摘要|transcript task|本轮附图/);
+});
+
+test('--image: missing file is rejected before any state; Codex gets -i for this round only', async (t) => {
+  const f = fixture(t, 'ok');
+  const missing = await f.run(f.start(['--image', path.join(f.root, 'missing.png')]), 'brief');
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /图片文件不存在或不可读：.*missing\.png/);
+  assert.ok(!fs.existsSync(path.join(f.runs, 'task')));
+
+  const shots = path.join(f.root, 'shots');
+  fs.mkdirSync(shots);
+  const [first, second] = ['a.png', 'b.png'].map((name) => {
+    fs.writeFileSync(path.join(shots, name), 'png');
+    return fs.realpathSync(path.join(shots, name));
+  });
+  const imageDir = path.dirname(first);
+  const hasAddDir = (argv, dir) => argv.some((value, i) => value === '--add-dir' && argv[i + 1] === dir);
+  const start = await f.run(f.start(['--image', path.relative(repo, first), '--image', second]), 'brief');
+  assert.equal(start.code, 0, start.stderr);
+  let { argv, prompt } = f.calls()[0];
+  assert.deepEqual(argv.slice(argv.indexOf('-C') + 2, argv.indexOf('-m')), ['-i', first, '-i', second]);
+  assert.ok(hasAddDir(argv, imageDir));
+  assert.equal(argv.filter((value) => value === imageDir).length, 1, 'one --add-dir for both images');
+  assert.ok(prompt.includes(`\n## 本轮附图\n- ${first}\n- ${second}\n（如当前工具支持多模态看图已直接附带；需要核对原图细节时也可直接读取上述路径。）\n\n## 运行约定\n`));
+  assert.deepEqual(f.state().turns[0].images, [first, second]);
+  assert.equal(f.state().pendingImages, null);
+  assert.equal(f.state().options.images, undefined);
+  const thread = f.state().threadId;
+
+  await until(() => !alive(f.state().supervisorPid));
+  const badSend = await f.run(['send', 'task', '--image', path.join(f.root, 'nope.png')], 'x');
+  assert.equal(badSend.code, 1);
+  assert.equal(f.state().turns.length, 1);
+  assert.equal(f.calls().length, 1);
+
+  assert.equal((await f.run(['send', 'task', '--image', second], '看第二张')).code, 0);
+  ({ argv, prompt } = f.calls()[1]);
+  assert.deepEqual(argv.slice(argv.indexOf('resume')), ['resume', '-i', second, thread, '-']);
+  assert.equal(argv.filter((value) => value === '-i').length, 1);
+  assert.ok(hasAddDir(argv, imageDir));
+  assert.ok(prompt.includes(`\n## 本轮附图\n- ${second}\n`));
+  assert.deepEqual(f.state().turns[1].images, [second]);
+
+  await until(() => !alive(f.state().supervisorPid));
+  assert.equal((await f.run(['send', 'task'], '继续')).code, 0);
+  ({ argv, prompt } = f.calls()[2]);
+  assert.ok(!argv.includes('-i'));
+  assert.ok(!hasAddDir(argv, imageDir));
+  assert.doesNotMatch(prompt, /本轮附图/);
+  assert.equal(f.state().turns[2].images, undefined);
+  assert.equal(f.state().threadId, thread);
+});
+
+test('--image: DSH gets the image folder and prompt listing, never -i', async (t) => {
+  const f = dshFixture(t);
+  const image = path.join(f.root, 'ref.png');
+  fs.writeFileSync(image, 'png');
+  const real = fs.realpathSync(image);
+  assert.equal((await f.run(f.start(['--image', image]), 'DSH brief')).code, 0);
+  const { argv, prompt } = f.calls()[0];
+  assert.ok(!argv.includes('-i'));
+  assert.ok(argv.some((value, i) => value === '--add-dir' && argv[i + 1] === path.dirname(real)));
+  assert.ok(prompt.includes(`\n## 本轮附图\n- ${real}\n`));
 });
 
 test('watch checks the saved headings before truncating a reply and leaves free prose for review', async (t) => {
@@ -3997,4 +4218,98 @@ test('default lookup keeps legacy tasks resumable in place and protects their na
   assert.ok(fs.existsSync(path.join(legacy, 'task/turn-2.last.txt')));
   assert.equal(fs.existsSync(path.join(f.runs, 'task')), false);
   assert.equal(fs.existsSync(path.join(f.root, '.agent-foreman/task')), false);
+});
+
+test('Matou v2 multi-role roster routes --role independently on shared agent and injects worker role prompt', async (t) => {
+  const f = fixture(t, 'ok');
+  const rolesFile = path.join(f.root, 'dispatch-roles.json');
+  const writeV2 = (roles, extra = {}) => fs.writeFileSync(rolesFile, JSON.stringify({
+    version: 2,
+    defaultRole: 'dev',
+    defaultAgent: 'codex',
+    idleMin: 10,
+    maxMin: 45,
+    askWaitMin: 10,
+    retries: 2,
+    allowSubDispatch: false,
+    roles,
+    ...extra,
+  }));
+  const initialRoles = [
+    { id: 'dev', presetKey: 'dev', name: '主力开发', enabled: true, mode: 'auto', agent: 'codex', model: 'gpt-6.1-sol', effort: 'medium', speed: 'default', role: '后端架构与核心功能开发。' },
+    { id: 'ui', presetKey: 'ui', name: '界面设计', enabled: true, mode: 'auto', agent: 'dsh', model: 'deepseek-flash', effort: 'high', role: '前端视觉与 1:1 确认稿还原。' },
+    { id: 'review', presetKey: 'review', name: '独立审核', enabled: true, mode: 'auto', agent: 'codex', model: 'gpt-6.2-astra', effort: 'xhigh', speed: 'fast', role: '只读独立审查，专挑边界反例，不改业务代码。' },
+    { id: 'agy', presetKey: 'agy', name: '点名攻坚', enabled: false, mode: 'explicit', agent: 'agy', model: 'gemini-pro-orchestrator', effort: 'high', role: '用户点名时接手。' },
+  ];
+  writeV2(initialRoles);
+  f.env.MATOU_FOREMAN_ROLES_FILE = rolesFile;
+
+  const rolesOut = await f.run(['roles']);
+  assert.equal(rolesOut.code, 0, rolesOut.stderr);
+  assert.match(rolesOut.stdout, /当前派活岗位配置/);
+  assert.match(rolesOut.stdout, /\*\*默认兜底岗位\*\*：主力开发（Codex）/);
+  assert.match(rolesOut.stdout, /\*\*独立审核\*\*（`--role 独立审核` \| 按职责自动派 \| 工具: Codex · 模型: gpt-6\.2-astra · 推理: 超高 · 速度: 快速）/);
+  assert.match(rolesOut.stdout, /已停用岗位（禁止派发）\*\*：点名攻坚/);
+
+  const cfg = JSON.parse((await f.run(['config'])).stdout);
+  assert.equal(cfg.defaults.role, '主力开发');
+  assert.equal(cfg.defaults.agent, 'codex');
+  assert.equal(cfg.defaults.model, 'gpt-6.1-sol');
+
+  // 1. Dispatch review role by Chinese name on codex -> gets astra + xhigh + fast + role prompt.
+  const reviewStart = await f.run(['start', 'audit-01', '--cd', f.root, '--role', '独立审核'], '审核边界情况');
+  assert.equal(reviewStart.code, 0, reviewStart.stderr);
+  const reviewCall = f.calls()[0];
+  assert.ok(reviewCall.argv.includes('gpt-6.2-astra'), reviewCall.argv.join(' '));
+  assert.ok(reviewCall.argv.includes('model_reasoning_effort="xhigh"'), reviewCall.argv.join(' '));
+  assert.ok(reviewCall.argv.includes('service_tier="fast"'), reviewCall.argv.join(' '));
+  assert.match(reviewCall.prompt, /## 本轮担任岗位：独立审核（由 Codex · gpt-6\.2-astra · 超高 执行）/);
+  assert.match(reviewCall.prompt, /- 岗位职责与准则：只读独立审查，专挑边界反例，不改业务代码。/);
+  const reviewState = f.state('audit-01');
+  assert.equal(reviewState.roleId, 'review');
+  assert.equal(reviewState.roleName, '独立审核');
+  const statusJson = JSON.parse((await f.run(['status', 'audit-01'])).stdout.split('\n--- last message ---\n')[0]);
+  assert.equal(statusJson.role, '独立审核');
+
+  // 2. Dispatch dev role by ID on same codex agent -> gets sol + medium + default independently.
+  const devStart = await f.run(['start', 'impl-01', '--cd', f.root, '--role', 'dev'], '实现核心接口');
+  assert.equal(devStart.code, 0, devStart.stderr);
+  const devCall = f.calls()[1];
+  assert.ok(devCall.argv.includes('gpt-6.1-sol'), devCall.argv.join(' '));
+  assert.ok(devCall.argv.includes('model_reasoning_effort="medium"'), devCall.argv.join(' '));
+  assert.ok(devCall.argv.includes('service_tier="default"'), devCall.argv.join(' '));
+  assert.match(devCall.prompt, /## 本轮担任岗位：主力开发/);
+  assert.match(devCall.prompt, /后端架构与核心功能开发。/);
+
+  // 3. Updating role text refreshes on send; deleting role preserves existing roleText; switching --role is rejected.
+  await until(() => !alive(f.state('audit-01').supervisorPid));
+  const updatedRoles = initialRoles.map((r) => r.id === 'review' ? { ...r, role: '更新后的审查准则：必须附复现步骤。' } : r);
+  writeV2(updatedRoles);
+  const sentSame = await f.run(['send', 'audit-01', '--role', '独立审核'], '继续审查');
+  assert.equal(sentSame.code, 0, sentSame.stderr);
+  assert.match(f.calls()[2].prompt, /更新后的审查准则：必须附复现步骤。/);
+  await until(() => !alive(f.state('audit-01').supervisorPid));
+
+  const switchRole = await f.run(['send', 'audit-01', '--role', '主力开发'], '尝试换岗位');
+  assert.equal(switchRole.code, 1);
+  assert.match(switchRole.stderr, /不能更换 --role/);
+
+  writeV2(updatedRoles.filter((r) => r.id !== 'review'));
+  const sentDeleted = await f.run(['send', 'audit-01'], '原岗位删除后继续');
+  assert.equal(sentDeleted.code, 0, sentDeleted.stderr);
+  assert.equal(f.state('audit-01').roleName, '独立审核');
+  assert.equal(f.state('audit-01').roleText, '更新后的审查准则：必须附复现步骤。');
+
+  // 4. Reject disabled role, unknown role, and conflicting --role + --agent.
+  writeV2(initialRoles);
+  for (const [name, flags, pattern] of [
+    ['reject-disabled', ['--role', '点名攻坚'], /停用/],
+    ['reject-unknown', ['--role', '不存在岗位'], /未找到岗位/],
+    ['reject-conflict', ['--role', '主力开发', '--agent', 'dsh'], /冲突/],
+  ]) {
+    const res = await f.run(['start', name, '--cd', f.root, ...flags], 'reject case');
+    assert.equal(res.code, 1, name);
+    assert.match(res.stderr, pattern, name);
+    assert.equal(fs.existsSync(path.join(f.runs, name, 'state.json')), false);
+  }
 });

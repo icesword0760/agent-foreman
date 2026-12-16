@@ -16,10 +16,10 @@
 | 命令 | 谁用 | 作用 |
 |---|---|---|
 | `guide [kickoff\|brief\|report\|review\|parallel\|reference]` | 发起方 | 查看当前手册和角色，或按需查看交代书、交活报告、验收流程和并行说明 |
-| `roles` | 发起方 | 打印用户在 Matou 派活设置中自定义的最新 Agent 生态位与转包策略 |
+| `roles` | 发起方 | 打印用户在 Matou 派活设置中自定义的最新岗位清单（名称、执行工具、模型、档位与职责） |
 | `config` | 发起方 | 打印生效的运行默认值及 Matou 配置路径（如存在） |
-| `start <task> --cd <dir> [--brief f]` | 发起方 | 新任务；不带 `--brief` 时从 stdin 读交代书 |
-| `send <task> [--message f]` | 发起方 | 在同一会话里继续（返工、下一关、转达用户决定）；`resume` 是别名 |
+| `start <task> --cd <dir> [--role 岗位] [--brief f] [--image 图]` | 发起方 | 新任务；不带 `--brief` 时从 stdin 读交代书 |
+| `send <task> [--message f] [--image 图]` | 发起方 | 在同一会话里继续（返工、下一关、转达用户决定）；`resume` 是别名 |
 | `review <task> <轮次> accept/rework/decision [--message 文件]` | 发起方 | 记录已交付轮次的验收依据或待决问题。不指定文件时从标准输入读取 |
 | `watch <task>` | 发起方 | 重新接上事件流（跟踪到期或回答提问后用） |
 | `status` | 发起方 | 列出任务名、状态和执行者 |
@@ -29,13 +29,15 @@
 | `note <task>` | 发起方 | 给工作中的协作者留言，不打断它 |
 | `ask <task> [--no-wait]` | 协作者 | 提问（运行约定里已教给协作者） |
 | `inbox <task>` | 协作者 | 读取新回答和留言 |
+| `transcript <task> [--last N\|--all]` | 协作者 | 查看 `--transcript` 传入的发起会话：只留用户原话、附图路径和主会话回复，过滤工具输出与系统提示，密钥打码。默认超过 15 轮时只显示第 1 轮和最近 12 轮 |
 | `models [--effort E]` | 发起方 | 列出候选模型和 `best` 的解析结果 |
 
 ## 常用选项
 
 | 选项 | 默认 | 说明 |
 |---|---|---|
-| `--agent` | `codex` | `dsh` 把任务派给 DSH CLI，`agy` 派给 Antigravity CLI（只在 `start` 时指定，之后的 `send` 沿用）。DSH 的 `--model` 可写 `flash`、`pro` 或完整型号，`--effort` 为 `off`/`low`/`high`/`max`。Antigravity 的 `--model` 默认 `gemini-pro-orchestrator`（Orchestrator，固定型号，没有推理档位，底栏和 ▶ 行不显示档位），也可写系列关键字 `hydrogen` / `argon` / `carbon` / `neon` / `flash`（用 `agy models` 解析该系列最新版）、家族名 `claude-opus-5-5` / `claude-sonnet-5-5` 或完整型号。Gemini 系列和 Claude 家族支持 `--effort low\|medium\|high\|xhigh`，默认 `high`。直接指定完整型号时无需查询目录，显式附加 `--effort` 会报错。用动态系列或 Claude 家族启动的任务可以通过 `send --effort` 重新解析档位。型号写错时 agy 直接拒绝，任务判失败、不重试；型号名含 `orchestrator` 时运行约定允许它派子代理（子代理先读原始交代、每步往 progress.log 记一行，因为子代理干活时主事件流是静默的），其他型号仍禁止；找不到模型或额度用完时直接失败，不重试、不换模型 |
+| `--role` | 默认兜底岗位 | 按岗位名称或 ID 派活（如 `--role 独立审核` / `--role review`），自动带入该岗位绑定的执行工具、模型、推理档位、速度与职责提示（同一执行工具可配置多个不同岗位）；仅在 `start` 时指定，之后的 `send` 自动沿用且不能更换岗位 |
+| `--agent` | `codex` | 兼容按底层工具直接派活：`dsh` 把任务派给 DSH CLI，`agy` 派给 Antigravity CLI（只在 `start` 时指定，之后的 `send` 沿用）。DSH 的 `--model` 可写 `flash`、`pro` 或完整型号，`--effort` 为 `off`/`low`/`high`/`max`。Antigravity 的 `--model` 默认 `gemini-pro-orchestrator`（Orchestrator，固定型号，没有推理档位，底栏和 ▶ 行不显示档位），也可写系列关键字 `hydrogen` / `argon` / `carbon` / `neon` / `flash`（用 `agy models` 解析该系列最新版）、家族名 `claude-opus-5-5` / `claude-sonnet-5-5` 或完整型号。Gemini 系列和 Claude 家族支持 `--effort low\|medium\|high\|xhigh`，默认 `high`。直接指定完整型号时无需查询目录，显式附加 `--effort` 会报错。用动态系列或 Claude 家族启动的任务可以通过 `send --effort` 重新解析档位。型号写错时 agy 直接拒绝，任务判失败、不重试；型号名含 `orchestrator` 时运行约定允许它派子代理（子代理先读原始交代、每步往 progress.log 记一行，因为子代理干活时主事件流是静默的），其他型号仍禁止；找不到模型或额度用完时直接失败，不重试、不换模型 |
 | `--model` / `--effort` | `sol` / `high` | Codex 默认 = 主力 sol 系列里版本最新的可用型号 + 高档推理。系列关键字 `astra`（前沿）、`sol`（主力）、`terra`（均衡）、`luna`（快速）都按「该系列最新版本」解析；`best` = 跨系列最高档（astra > sol > terra > luna，再比版本），不按目录排序。操作电脑界面的部分（computer use，含 Blender 建模）不换主模型，由脚本在运行约定里要求主 Codex 用 `spawn_agent` 派 terra 最新版子代理完成（必须带 `fork_turns="none"`，否则模型设置不生效）。`start` 和续跑时按所选系列解析；出现不认识的系列会 ⚠ 提醒确认；该系列没有可用型号时直接报错，不自动换系列。`codex debug models` 偶尔返回过时的内置目录，脚本会记住 7 天内见过的型号，不会因此降级。显式写型号名则直接用。模型繁忙时脚本会退避重试，持续失败就报告用户 |
 | `--speed` | `default` | Codex 的 `start` / `send` / `resume` 可指定 `default\|fast\|ultrafast\|priority\|flex`。显式速度优先，其次是非默认的 `CODEX_SERVICE_TIER`、码头设置及内置普通档 |
 | `--idle-min` | 10 | 多久没动静判定卡住，结束本轮并重试 |
@@ -44,6 +46,7 @@
 | `--retries` / `--backoff` | 3 / `2,5,10` | 卡住或断线后的重试次数和间隔（分钟） |
 | `--ask-wait-min` | 10 | 协作者阻塞提问时最长等多久 |
 | `--add-dir D` | — | 额外允许写的目录，可重复 |
+| `--image 文件` | — | `start` / `send` / `resume` 可用，可重复。文件不存在时直接报错，不建任务。Codex 用 `-i` 直接附图；所有协作者都会在本轮指令的「本轮附图」里看到绝对路径，并获得图片所在目录的访问权限。只对当轮生效（断线重试会重发），下一次 `send` 不会自动带上 |
 | `--sandbox` | 关 | 默认不开沙箱（Codex 为 `danger-full-access`，审批策略 `never`）。任务不该碰工作目录外的东西、又想用系统兜底时才加，限制写范围、联网、监听端口、启动浏览器和 `git add` |
 | `--network` | 关 | 只在 `--sandbox` 下有意义：沙箱内允许联网 |
 | `--full-access` | 开 | 已是默认；对之前受限运行的旧任务 `send` 时用它放开。每轮结束报告工作目录外的新改动 |
@@ -109,7 +112,7 @@
 
 独立版从技能目录读取 `handbook.md`、`kickoff.md`、`review.md`、`brief-template.md` 和 `report-template.md`。另存同名文件到 `~/.claude/agent-foreman/` 即可分别自定义，移走对应文件恢复默认。指定 FOREMAN_RUN_DIR 时放在其父目录。码头托管环境提供 dispatch-roles.json 路径时，只读取该目录以 dispatch- 开头的对应文件或内置默认。
 
-`start --transcript "原始记录路径"` 只传发起方主动提供的文件路径，后续轮次沿用。只提供允许协作者查阅的记录。
+`start --transcript "原始记录路径"` 只传发起方主动提供的文件路径，后续轮次沿用。只提供允许协作者查阅的记录。传了路径时，运行约定会要求协作者在实现、界面还原和方案取舍类任务开工前运行 `transcript` 对照交代书。它能读 Claude Code、Codex、DSH 和 Antigravity 的会话记录；`.zstd` 压缩记录需要 Node.js 22.15 或更新，旧版本会明确提示读不了。单条超过 64 MB 或格式损坏的记录会跳过并在输出开头注明条数。
 
 ## 派活粒度和排查示例
 

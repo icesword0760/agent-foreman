@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const SCRIPT = fileURLToPath(import.meta.url);
 const DEFAULT_RUNS = path.join(os.homedir(), '.agent-foreman', 'runs');
@@ -23,6 +24,57 @@ const AGY_SERIES = ['hydrogen', 'argon', 'carbon', 'neon', 'flash'];
 const AGY_EFFORT_FAMILIES = ['claude-opus-5-5', 'claude-sonnet-5-5'];
 const AGENT_IDS = ['codex', 'dsh', 'agy'];
 const CODEX_SPEEDS = ['default', 'fast', 'ultrafast', 'priority', 'flex'];
+const AGENT_DISPLAY_NAMES = { codex: 'Codex', dsh: 'DSH', agy: 'Antigravity（反重力）' };
+const EFFORT_LABELS_ZH = { off: '关闭', none: '无', minimal: '极低', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高' };
+const SPEED_LABELS_ZH = { fast: '快速', ultrafast: '超快', priority: '优先', flex: '弹性' };
+const BUILTIN_PRESET_ROLES = [
+  {
+    id: 'dev',
+    presetKey: 'dev',
+    name: '主力开发',
+    enabled: true,
+    mode: 'auto',
+    agent: 'codex',
+    model: 'sol',
+    effort: 'high',
+    speed: 'default',
+    role: '方案定好后的后端、架构与功能落地：细节设计、编码与测试、重构、源码阅读与调研、数据处理与打包；涉及点击软件界面或操作桌面时，按运行说明派界面操作子代理完成。',
+  },
+  {
+    id: 'ui',
+    presetKey: 'ui',
+    name: '界面设计',
+    enabled: true,
+    mode: 'auto',
+    agent: 'dsh',
+    model: 'deepseek-flash',
+    effort: 'high',
+    role: '前端与原生界面的视觉设计与实现：页面与组件的布局、样式、交互状态与 1:1 确认稿还原。须完整阅读设计稿结构与样式并核对真实渲染画面，保留既有未变更的控件与交互，不把内部工程术语写成界面文案。',
+  },
+  {
+    id: 'review',
+    presetKey: 'review',
+    name: '独立审核',
+    enabled: true,
+    mode: 'auto',
+    agent: 'codex',
+    model: 'astra',
+    effort: 'high',
+    speed: 'default',
+    role: '仅在复杂逻辑/协议改动、多端对齐或界面交互交付时按需派发（简单小改动不派）；只读审查，不直接改业务代码。对照用户原话、确认稿与真实运行产物挑刺：逻辑改动专查边界反例与存量回归；界面与多端改动不看原执行者自测报告，站普通用户视角逐端核对画面一致性、既有功能完整性与文案可读性。',
+  },
+  {
+    id: 'agy',
+    presetKey: 'agy',
+    name: '点名攻坚',
+    enabled: true,
+    mode: 'explicit',
+    agent: 'agy',
+    model: 'gemini-pro-orchestrator',
+    effort: 'high',
+    role: '用户点名时接手复杂调研、跨模块攻坚或独立第二视角复核（选 Orchestrator 模型时可自派内部子代理并行推进；额度耗尽或型号不可用时直接停下汇报，不自动换人）。',
+  },
+];
 
 const DEFAULTS = { askWaitMin: 10, model: 'sol', effort: 'high', idleMin: 10, warnMin: 3, maxMin: 45, retries: 3, backoffMin: [2, 5, 10] };
 const validMinutes = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 600;
@@ -55,18 +107,95 @@ function readDefaultsConfig() {
   return result;
 }
 
+function defaultAgentParams(agent) {
+  if (agent === 'dsh') return { model: 'deepseek-flash', effort: 'high', speed: undefined };
+  if (agent === 'agy') return { model: 'gemini-pro-orchestrator', effort: 'high', speed: undefined };
+  return { model: 'sol', effort: 'high', speed: 'default' };
+}
+
+function normalizeV2Role(item, index) {
+  if (!item || typeof item !== 'object') return null;
+  const agent = AGENT_IDS.includes(item.agent) ? item.agent : 'codex';
+  const def = defaultAgentParams(agent);
+  const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `role-${index + 1}`;
+  const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : id;
+  const model = typeof item.model === 'string' && item.model.trim() ? item.model.trim() : def.model;
+  const effort = typeof item.effort === 'string' && item.effort.trim() ? item.effort.trim() : def.effort;
+  const speed = agent === 'codex'
+    ? (typeof item.speed === 'string' && item.speed.trim() ? item.speed.trim() : 'default')
+    : undefined;
+  const role = typeof item.role === 'string' ? item.role.replace(/\r\n?/g, '\n').trim() : '';
+  return {
+    id,
+    presetKey: typeof item.presetKey === 'string' && item.presetKey.trim() ? item.presetKey.trim() : undefined,
+    name,
+    enabled: item.enabled !== false,
+    mode: item.mode === 'explicit' ? 'explicit' : 'auto',
+    agent,
+    model,
+    effort,
+    ...(speed != null ? { speed } : {}),
+    role,
+  };
+}
+
+function findRoleInList(list, query) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q || !Array.isArray(list)) return null;
+  return list.find((r) => r.id.toLowerCase() === q || (r.name && r.name.toLowerCase() === q)) || null;
+}
+
+function defaultV2Role(roles) {
+  if (!roles?.roles?.length) return null;
+  return roles.roles.find((r) => r.enabled && r.id === roles.defaultRole)
+    || roles.roles.find((r) => r.enabled)
+    || null;
+}
+
+function findV2RoleForAgent(roles, agent) {
+  if (!roles?.roles?.length) return null;
+  const fallback = defaultV2Role(roles);
+  if (fallback && fallback.agent === agent) return fallback;
+  return roles.roles.find((r) => r.enabled && r.agent === agent && r.mode === 'auto')
+    || roles.roles.find((r) => r.enabled && r.agent === agent)
+    || null;
+}
+
 function readMatouRolesConfig(legacyAgent) {
   const file = process.env.MATOU_FOREMAN_ROLES_FILE;
   if (!file) return null;
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.agents)) return null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.version === 2 && Array.isArray(parsed.roles)) {
+      const normalizedRoles = parsed.roles.map(normalizeV2Role).filter(Boolean);
+      const list = normalizedRoles.length ? normalizedRoles : BUILTIN_PRESET_ROLES.map((r) => ({ ...r }));
+      const fallback = list.find((r) => r.enabled && r.id === parsed.defaultRole)
+        || list.find((r) => r.enabled && r.agent === parsed.defaultAgent)
+        || list.find((r) => r.enabled);
+      const roles = {
+        version: 2,
+        path: file,
+        allowSubDispatch: parsed.allowSubDispatch === true,
+        roles: list,
+        agents: [],
+        defaultRole: fallback?.id ?? 'dev',
+        defaultAgent: fallback?.agent ?? 'codex',
+      };
+      for (const key of SUPERVISION_FIELDS) {
+        const validate = key === 'retries' ? validRetries : validMinutes;
+        if (validate(parsed[key])) roles[key] = parsed[key];
+      }
+      return roles;
+    }
+    if (parsed.version !== 1 || !Array.isArray(parsed.agents)) return null;
     const agents = parsed.agents.filter((item) => item && typeof item.id === 'string' && item.id.trim());
     const enabled = (id) => {
       const agent = agents.find((entry) => entry.id === id);
       return agent && agent.enabled !== false;
     };
     const roles = {
+      version: 1,
       path: file,
       allowSubDispatch: parsed.allowSubDispatch !== false,
       agents,
@@ -88,9 +217,42 @@ function readMatouRolesConfig(legacyAgent) {
 
 function formatMatouRolesMarkdown(roles, defaultAgent = 'codex') {
   if (!roles) return '';
-  const names = { codex: 'Codex', dsh: 'DSH', agy: 'Antigravity（反重力）' };
-  const efforts = { off: '关闭', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高' };
-  const speeds = { fast: '快速', ultrafast: '超快', priority: '优先', flex: '弹性' };
+  const names = AGENT_DISPLAY_NAMES;
+  const efforts = EFFORT_LABELS_ZH;
+  const speeds = SPEED_LABELS_ZH;
+  if (roles.version === 2) {
+    const enabled = roles.roles.filter((r) => r.enabled);
+    const disabled = roles.roles.filter((r) => !r.enabled);
+    const fallback = defaultV2Role(roles);
+    const lines = ['## 当前派活岗位配置（以用户在 Matou 设置页保存为准）', ''];
+    if (fallback) {
+      const agentLabel = Object.hasOwn(names, fallback.agent) ? names[fallback.agent] : fallback.agent;
+      lines.push(`- **默认兜底岗位**：${fallback.name}（${agentLabel}）`);
+    }
+    for (const r of enabled) {
+      const agentLabel = Object.hasOwn(names, r.agent) ? names[r.agent] : r.agent;
+      const tag = fallback && r.id === fallback.id ? '默认兜底主力' : (r.mode === 'explicit' ? '仅点名时派' : '按职责自动派');
+      const model = typeof r.model === 'string' ? r.model : '';
+      const effortFixed = r.agent === 'agy' && /orchestrator/i.test(model);
+      const suffix = r.agent === 'agy' ? /-(low|medium|high|xhigh)$/i.exec(model)?.[1].toLowerCase() : null;
+      const effort = suffix || (typeof r.effort === 'string' ? r.effort : '');
+      const speed = r.agent === 'codex' && typeof r.speed === 'string' && r.speed !== 'default' ? r.speed : '';
+      const specs = [
+        `工具: ${agentLabel}`,
+        model ? `模型: ${model}` : null,
+        effortFixed ? '无推理档位' : (effort ? `推理: ${Object.hasOwn(efforts, effort) ? efforts[effort] : effort}` : null),
+        speed ? `速度: ${Object.hasOwn(speeds, speed) ? speeds[speed] : speed}` : null,
+      ].filter(Boolean).join(' · ');
+      const roleText = String(r.role || '').replace(/\r\n?/g, '\n').trim().replace(/\n/g, '\n  ');
+      lines.push(`- **${r.name}**（\`--role ${r.name}\` | ${tag} | ${specs}）：${roleText || '按岗位名称执行。'}`);
+    }
+    if (disabled.length) {
+      lines.push(`- **已停用岗位（禁止派发）**：${disabled.map((r) => r.name).join('、')}`);
+    }
+    lines.push('- **二次转包策略**：已关闭（所有协作者禁止二次转包，只允许顶层主会话派活；Orchestrator 模型内部自带的并行子代理不受影响）');
+    lines.push('- 派活时用 `foreman start <任务名> --role <岗位名> --cd <目录>`，不要显式传 `--speed`、`--model` 或 `--effort`；这些配置与岗位职责由 `foreman` 按所选岗位自动带入。');
+    return lines.join('\n');
+  }
   const enabled = roles.agents.filter((a) => a.enabled !== false);
   const disabled = roles.agents.filter((a) => a.enabled === false);
   const lines = ['## 用户自定义 Agent 生态位与默认配置（以本节为准）', ''];
@@ -125,12 +287,31 @@ function formatMatouRolesMarkdown(roles, defaultAgent = 'codex') {
   return lines.join('\n');
 }
 
+function formatWorkerRoleSection(state) {
+  const name = String(state.roleName || '').trim();
+  const text = String(state.roleText || '').replace(/\r\n?/g, '\n').trim();
+  if (!name && !text) return '';
+  const agent = state.agent || 'codex';
+  const agentLabel = Object.hasOwn(AGENT_DISPLAY_NAMES, agent) ? AGENT_DISPLAY_NAMES[agent] : agent;
+  const model = String(state.options?.model || '').trim();
+  const effortFixed = agent === 'agy' && /orchestrator/i.test(model);
+  const effort = effortFixed ? '' : (displayEffort(state) || '');
+  const parts = [
+    agentLabel,
+    model || null,
+    effort ? (Object.hasOwn(EFFORT_LABELS_ZH, effort) ? EFFORT_LABELS_ZH[effort] : effort) : null,
+  ].filter(Boolean);
+  let out = `\n## 本轮担任岗位：${name || '协作者'}（由 ${parts.join(' · ')} 执行）\n`;
+  if (text) out += `- 岗位职责与准则：${text}\n`;
+  return out;
+}
+
 function isAutoDispatchRole(role) {
   return Boolean(role && role.enabled !== false && role.mode === 'auto');
 }
 
 function configuredSubDispatchPeers(roles, agent) {
-  if (!roles.allowSubDispatch) return [];
+  if (!roles.allowSubDispatch || roles.version === 2) return [];
   return AGENT_IDS.filter((id) => id !== agent)
     .map((id) => roles.agents.find((role) => role.id === id))
     .filter(isAutoDispatchRole)
@@ -145,9 +326,10 @@ function codexRoleSpeed(role) {
   return typeof role?.speed === 'string' ? role.speed.trim() || undefined : undefined;
 }
 
-function configuredDefaults(defaults, agent, ignored = [], roles = null) {
+function configuredDefaults(defaults, agent, ignored = [], roles = null, selectedRole = null) {
   const { agent: _agent, model, ...rest } = defaults;
-  const agentRole = roles?.agents?.find((a) => a.id === agent);
+  const agentRole = selectedRole
+    || (roles?.version === 2 ? findV2RoleForAgent(roles, agent) : roles?.agents?.find((a) => a.id === agent));
   if (agent === 'dsh' && ['medium', 'xhigh'].includes(rest.effort)) {
     ignored.push(`已忽略：effort=${JSON.stringify(rest.effort)}（DSH 不支持，使用内置 high）`);
     delete rest.effort;
@@ -160,7 +342,7 @@ function configuredDefaults(defaults, agent, ignored = [], roles = null) {
     if (typeof agentRole.model === 'string' && agentRole.model.trim()) resolved.model = agentRole.model.trim();
     if (typeof agentRole.effort === 'string' && agentRole.effort.trim()) {
       const ok = agent === 'dsh'
-        ? ['off', 'low', 'high', 'max'].includes(agentRole.effort)
+        ? ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(agentRole.effort)
         : ['low', 'medium', 'high', 'xhigh'].includes(agentRole.effort);
       if (ok) resolved.effort = agentRole.effort;
     }
@@ -180,7 +362,7 @@ const usage = `Usage:
   mt-foreman roles
   mt-foreman config  (outside Matou: node scripts/foreman.mjs config)
   mt-foreman models [--model M] [--effort E] [--refresh-models]
-  mt-foreman start  商城-购物车-01 --cd <dir> [--brief <file>] [options]
+  mt-foreman start  商城-购物车-01 --cd <dir> [--role <岗位>] [--brief <file>] [options]
   mt-foreman send   商城-购物车-01 [--message <file>] [options] (resume is an alias)
   mt-foreman review 商城-购物车-01 <round> accept|rework|decision [--message <file>]
   mt-foreman watch  商城-购物车-01
@@ -188,6 +370,7 @@ const usage = `Usage:
   mt-foreman stop   商城-购物车-01
   mt-foreman ask    商城-购物车-01 [--no-wait] [--wait-min N] (执行者; question from stdin)
   mt-foreman inbox  商城-购物车-01 (执行者)
+  mt-foreman transcript 商城-购物车-01 [--last N | --all] (执行者; 查看发起会话的用户原话)
   mt-foreman answer 商城-购物车-01 [n] (监工; answer from stdin)
   mt-foreman note   商城-购物车-01 (监工; note from stdin)
 (独立版使用 node scripts/foreman.mjs，码头内使用配套版本的 mt-foreman)
@@ -199,7 +382,9 @@ Exit code 8: 跟踪到期，任务继续运行。
 Options:
   默认值可写在 ${CONFIG}，命令行参数优先。
   FOREMAN_RUN_DIR selects a custom, self-contained run directory.
-  --transcript <file> (start only, optional original conversation)
+  --transcript <file> (start only, optional original conversation; workers read it with transcript)
+  --image <file> (start/send/resume, repeatable; attached to this round only)
+  --role <岗位名或ID> (start；优先按岗位配置自动带入工具、模型、档位与岗位职责)
   --agent codex|dsh|agy (codex; start). DSH_BIN / AGY_BIN override dsh / agy from PATH.
   agy defaults: --model gemini-pro-orchestrator (fixed; no effort levels).
   --model hydrogen|argon|carbon|neon|flash picks the newest at --effort low|medium|high|xhigh (high).
@@ -232,6 +417,13 @@ function parseArgs(argv) {
     }
     return { cmd, task: topic, opts: { addDirs: [] } };
   }
+  if (cmd === 'transcript') {
+    const [, task, ...rest] = argv;
+    if (rest.length === 0) return { cmd, task, opts: {} };
+    if (rest.length === 1 && rest[0] === '--all') return { cmd, task, opts: { all: true } };
+    if (rest.length === 2 && rest[0] === '--last' && /^[1-9]\d*$/.test(rest[1])) return { cmd, task, opts: { last: Number(rest[1]) } };
+    throw new Error(usage);
+  }
   if (cmd === 'roles') {
     if (argv.length > 1) throw new Error(usage);
     return { cmd, task: undefined, opts: { addDirs: [] } };
@@ -256,9 +448,27 @@ function parseArgs(argv) {
         opts.transcript = path.resolve(next());
         if (!fs.statSync(opts.transcript).isFile()) throw new Error('原始记录必须是文件');
         break;
+      case '--image': {
+        if (!['start', 'send', 'resume'].includes(cmd)) throw new Error(usage);
+        // Checked here so a bad path never creates or touches task state.
+        const image = physicalPath(path.resolve(next()));
+        try {
+          if (!fs.statSync(image).isFile()) throw new Error('not a file');
+          fs.accessSync(image, fs.constants.R_OK);
+        } catch { throw new Error(`图片文件不存在或不可读：${image}`); }
+        (opts.images ??= []).push(image);
+        break;
+      }
       case '--brief': opts.brief = path.resolve(next()); break;
       case '--message': opts.message = path.resolve(next()); break;
       case '--agent': opts.agent = next(); break;
+      case '--role': {
+        if (!['start', 'send', 'resume'].includes(cmd)) throw new Error(usage);
+        const value = next().trim();
+        if (!value || value.includes('\0')) throw new Error('无效的 --role');
+        opts.role = value;
+        break;
+      }
       case '--model': opts.model = next(); break;
       case '--effort': opts.effort = next(); break;
       case '--speed':
@@ -689,9 +899,10 @@ function blockingQuestion(state) {
 }
 const shellTask = (task) => /^[\p{L}\p{N}._-]+$/u.test(task) ? task : `'${task}'`;
 const runDirPrefix = () => RUNS === DEFAULT_RUNS ? '' : `FOREMAN_RUN_DIR="${RUNS}" `;
-const watchCommand = (task) => `${runDirPrefix()}node "${SCRIPT}" watch ${shellTask(task)}`;
+const foremanCommand = () => `${runDirPrefix()}node "${SCRIPT}"`;
+const watchCommand = (task) => `${foremanCommand()} watch ${shellTask(task)}`;
 function questionNotice(state, question) {
-  const command = `${runDirPrefix()}node "${SCRIPT}"`;
+  const command = foremanCommand();
   return `❓ ${state.task} 正在等你回答 #${question.n}：${short(question.text, 300)}
 完整问题：${mailPath(state.task, 'questions', `q-${question.n}`)}
 回答：${command} answer ${shellTask(state.task)} ${question.n} <<'EOF' … EOF；回答后用 Monitor 运行 ${command} watch ${shellTask(state.task)} 继续跟踪`;
@@ -815,6 +1026,11 @@ function protocolFooter(state, review) {
     feed(state, `协作手册已更新，本轮起使用以下全文：\n${rules}`);
   state.handbookRevision = revision;
   const transcript = state.ownerSession?.transcriptPath || state.transcriptPath;
+  const command = foremanCommand();
+  const task = shellTask(state.task);
+  const transcriptRule = transcript ? `- 交代书是发起方的转述摘要，不是圣旨。实现、界面还原和方案取舍类任务，开工前先运行 \`${command} transcript ${task}\` 扫一遍用户原话和主会话讨论脉络，再对照交代书；调研、只读审查等轻量任务按需查看（加 \`--last N\` 或 \`--all\` 调整范围；原始记录：${transcript}）。对话里中途被用户否掉的想法以用户后续确认为准。\n` : '';
+  const images = state.pendingImages ?? [];
+  const imageSection = images.length ? `\n## 本轮附图\n${images.map((image) => `- ${image}`).join('\n')}\n（如当前工具支持多模态看图已直接附带；需要核对原图细节时也可直接读取上述路径。）\n` : '';
   const dir = state.artifactsDir || runDir(state.task);
   const progress = path.join(dir, 'progress.log');
   const isAgyOrchestrator = state.agent === 'agy' && /orchestrator/i.test(state.options.model ?? '');
@@ -826,16 +1042,18 @@ function protocolFooter(state, review) {
   const dispatchRule = peers.length
     ? `不要使用 agent-foreman 技能。外部协作只使用下面的 foreman start 命令。${state.agent === 'codex' && state.options.terraModel ? '内部子代理仅按下方 terra 约定使用。' : state.agent !== 'agy' ? '内部子代理禁用。' : ''}`
     : `不要使用 agent-foreman 技能，不要再启动 codex${isAgyOrchestrator ? '。' : state.agent !== 'agy' && state.options.terraModel ? '；只允许下述 terra 界面操作子代理，不要派生其他子 Agent。' : '，也不要派生子 Agent。'}`;
+  const roleSection = formatWorkerRoleSection(state);
   return `
 
 ---
 ## 本轮协作手册（替换之前的手册）
 ${rules}
-
+${imageSection}${roleSection}
 ## 运行约定
-- 你是协作者。本轮为${state.threadId ? '续做，沿用已确认的任务决定' : '新会话首次开工'}。手册不改变用户授权、项目限制和任务目标。
-- 本轮动手前运行 ${runDirPrefix()}node "${SCRIPT}" guide kickoff ${shellTask(state.task)} ${state.turns.length + 1}，按本轮「开工与沟通」处理对齐、提问和分歧。需提问用下方 ask。
-${review ? `- 上轮验收反馈（${reviewLabels[review.verdict]}）：${review.text}\n` : ''}${transcript ? `- 发起会话原始记录：${transcript}。按需核对用户原话，无须通读，已否决的想法不算结论。\n` : ''}- 付费、对外发送、发布、删除数据或不可逆操作须先得到用户授权。
+- 你是协作者，与发起方是并肩同事，共同对用户的原始意图负责。本轮为${state.threadId ? '续做，沿用已确认的任务决定' : '新会话首次开工'}。手册不改变用户授权、项目限制和任务目标。
+- 本轮动手前运行 ${command} guide kickoff ${task} ${state.turns.length + 1}，按本轮「开工与沟通」处理对齐、提问和分歧。需提问或提出异议用下方 ask。
+- 有分歧先用 ask 讨论，双方都以用户原始意图为准；发起方答复后仍有实质分歧，暂停争议项并在 ask 里标明「请升级给用户」。方向分歧、原意核对、升级给用户的问题和需要用户授权的操作，等不到答复就停下结束本轮并说明在等什么，不按自己的倾向先做。
+${review ? `- 上轮验收反馈（${reviewLabels[review.verdict]}）：${review.text}\n` : ''}${transcriptRule}- 付费、对外发送、发布、删除数据或不可逆操作须先得到用户授权。
 - ${dispatchRule}
 - 需要的工具（如某个 MCP 服务）一开始没出现时，先等 30 秒再查一次，仍然没有才算没有；不要一看不到就下结论或改用别的办法。
 - 只在工作目录 ${state.options.cd}${state.options.addDirs.length ? `（另允许：${state.options.addDirs.join('、')}）` : ''}和本任务材料目录内写文件；不要执行 git push；只有交代书明确要求时才 git commit，并且只提交到交代书指定的分支。
@@ -845,7 +1063,7 @@ ${review ? `- 上轮验收反馈（${reviewLabels[review.verdict]}）：${review
   问题：写清背景、可选做法，以及你倾向哪一种、为什么
   EOF
   它会等待回答，最长 ${askWaitMin} 分钟。收到答复后按协作手册核对；等不到回答时按命令打印的说明处理。
-- 不影响继续工作的问题，在同一命令后加 --no-wait，写明你先按哪种做法进行，然后继续工作。
+- 不影响方向的小问题可以加 --no-wait，边做边等。
 - 每完成一个步骤，运行 ${runDirPrefix()}node "${SCRIPT}" inbox ${shellTask(state.task)}，查看有没有新的回答或留言，结合目标核对。
 - 进度：每完成一个步骤，向 ${progress} 追加一行「时间 步骤 结果」。
 - 长命令（安装、渲染、录屏等超过 1 分钟的命令）把输出 tee 到 ${path.join(dir, 'logs')}/ 下的日志文件，例如 \`cmd 2>&1 | tee ${path.join(dir, 'logs')}/render.log\`。
@@ -866,6 +1084,231 @@ ${isAgyOrchestrator ? `- 可以按需要派子代理（define_subagent、invoke_
     ? '- Antigravity 的内部子代理（browser_subagent、invoke_subagent、define_subagent 等）禁用。外部协作使用上面的 Foreman 命令。'
     : '- 不要派生子代理（browser_subagent、invoke_subagent、define_subagent 等），全部自己做。'}` : ''}`;
 
+}
+
+// `transcript <task>`: read-only view of the issuing session's dialogue. Tool output, thinking and
+// system noise are dropped so a worker can check the user's own words and pasted image paths
+// against the brief. Reads Claude Code, Codex, DSH and Antigravity conversation records.
+const TRANSCRIPT_MAX_LINE_BYTES = 64 * 1024 * 1024; // Pasted screenshots make some user rows tens of MB.
+const TRANSCRIPT_RECENT_TURNS = 12;
+const TRANSCRIPT_INLINE_LIMIT = 15;
+const TRANSCRIPT_USER_CAP = 8000;
+const TRANSCRIPT_ASSISTANT_CAP = 2400;
+const TRANSCRIPT_NOISE = ['<task-notification>', '<system-reminder>', '<SYSTEM_MESSAGE>', '<command-name>',
+  '<local-command-stdout>', '<local-command-caveat>', '<bash-stdout>', '<bash-stderr>', '<environment_context>',
+  '# AGENTS.md instructions', '<permissions instructions>', '[SYSTEM NOTIFICATION - NOT USER INPUT]'];
+const CLAUDE_AUXILIARY = ['isMeta', 'isCompactSummary', 'isSidechain', 'is_sidechain', 'isApiErrorMessage'];
+const SECRET_PATTERNS = [/\bbearer\s+[A-Za-z0-9._-]{16,}/gi, /\bsk-[A-Za-z0-9_-]{16,}/g, /\bAIza[0-9A-Za-z_-]{20,}/g,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/g, /\bAKIA[0-9A-Z]{16}\b/g];
+// Keeps the `key=` prefix of credential assignments; JWTs and private keys are replaced whole.
+const CREDENTIAL_PATTERN = /(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd)["']?\s*[:=]\s*)(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s,;'"<>`]+)|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z]+ )?PRIVATE KEY-----|$)/gi;
+
+function redactSecrets(text) {
+  for (const pattern of SECRET_PATTERNS) text = text.replace(pattern, '[REDACTED]');
+  return text.replace(CREDENTIAL_PATTERN, (_, prefix = '') => `${prefix}[REDACTED]`);
+}
+
+// Keep the head and tail of long text, preferring whole lines; only a line longer than the whole limit is cut.
+function fitText(text, limit, marker = '…') {
+  if (text.length <= limit) return text;
+  const room = limit - marker.length;
+  const fitLine = (line, width, tail) => line.length <= width ? line
+    : line.length <= limit ? '' : tail ? line.slice(line.length - width) : line.slice(0, width);
+  const lines = text.split('\n');
+  const half = Math.floor(room / 2);
+  if (lines.length === 1) return fitLine(text, half, false) + marker + fitLine(text, room - half, true);
+  let head = '';
+  for (const line of lines) {
+    const part = fitLine(line, Math.max(0, half - head.length - 1), false);
+    if ((!part && line) || head.length + part.length + 1 > half) break;
+    head += part + '\n';
+  }
+  const remaining = room - head.length;
+  const tail = [];
+  let tailLength = 0;
+  for (const line of lines.toReversed()) {
+    const part = fitLine(line, Math.max(0, remaining - tailLength - 1), true);
+    if ((!part && line) || tailLength + part.length + 1 > remaining) break;
+    tailLength += part.length + 1;
+    tail.unshift(part);
+  }
+  return head + marker + tail.map((line) => '\n' + line).join('');
+}
+
+const isTranscriptNoise = (text) => TRANSCRIPT_NOISE.some((prefix) => text.trimStart().startsWith(prefix));
+
+function transcriptImagePath(block) {
+  const value = [block.source?.path, block.source?.file_path, block.path, block.file_path, block.image_url?.url, block.image_url]
+    .find((candidate) => typeof candidate === 'string')?.trim();
+  return value && !value.startsWith('data:') && (value.startsWith('/') || value.startsWith('file://') || value.includes(':\\')) ? value : null;
+}
+
+function transcriptContent(content) {
+  if (typeof content === 'string') {
+    const text = content.trim();
+    return text && !isTranscriptNoise(text) ? text : null;
+  }
+  if (!Array.isArray(content)) return null;
+  const parts = [];
+  for (const block of content) {
+    const type = typeof block?.type === 'string' ? block.type : null;
+    if (type === 'image' || type === 'input_image') {
+      const image = transcriptImagePath(block);
+      parts.push(image ? `[附图: ${image}]` : '[附图（内联图片）]');
+    } else if (type == null || ['text', 'input_text', 'output_text'].includes(type)) {
+      const text = typeof block?.text === 'string' ? block.text.trim() : '';
+      if (text && !isTranscriptNoise(text)) parts.push(text);
+    }
+  }
+  return parts.length ? parts.join('\n') : null;
+}
+
+// Returns [role, text] for a dialogue row, or null for tool calls, thinking, metadata and unknown rows.
+function transcriptMessage(row) {
+  if (!row || typeof row !== 'object') return null;
+  let role;
+  let content;
+  const message = row.message;
+  if ((row.type === 'user' || row.type === 'assistant') && message && typeof message === 'object' && !Array.isArray(message)) {
+    // Claude Code: tool results arrive as user rows with tool_result blocks, which transcriptContent drops.
+    if (CLAUDE_AUXILIARY.some((key) => row[key] === true) || message.role !== row.type) return null;
+    [role, content] = [row.type, message.content];
+  } else if (row.type === 'response_item' && row.payload?.type === 'message') { // Codex
+    if (row.payload.role !== 'user' && row.payload.role !== 'assistant') return null;
+    [role, content] = [row.payload.role, row.payload.content];
+  } else if (row.type === 'user/message' || row.type === 'assistant/message') { // DSH
+    [role, content] = [row.type.split('/')[0], row.data?.content];
+  } else if (row.type === 'USER_INPUT' || row.source === 'USER_EXPLICIT') { // Antigravity
+    [role, content] = ['user', row.content];
+  } else if (row.type === 'PLANNER_RESPONSE' || row.source === 'MODEL') {
+    [role, content] = ['assistant', row.content];
+  } else return null;
+  const text = transcriptContent(content);
+  return text == null ? null : [role, text];
+}
+
+function appendTranscriptMessage(turns, role, text) {
+  text = redactSecrets(text.replace(/\r\n?/g, '\n').replace(/(?!\n)\p{Cc}/gu, '')).trim();
+  if (!text) return;
+  const last = turns.at(-1);
+  if (role === 'user') {
+    // Consecutive user rows (text plus pasted images, retries) form one turn.
+    if (last && !last.assistant.length) {
+      if (last.user.at(-1) !== text) last.user.push(text);
+      return;
+    }
+    turns.push({ index: turns.length + 1, user: [text], assistant: [] });
+  } else if (last && last.assistant.at(-1) !== text) last.assistant.push(text);
+}
+
+function transcriptStream(file) {
+  const source = fs.createReadStream(file);
+  if (!file.endsWith('.zstd')) return source;
+  if (typeof zlib.createZstdDecompress !== 'function') {
+    source.destroy();
+    throw new Error(`当前 Node.js 不支持解压 zstd，读不了压缩的会话记录：${file}（需要 Node.js 22.15 或更新）`);
+  }
+  const decoder = zlib.createZstdDecompress();
+  source.on('error', (err) => decoder.destroy(err));
+  return source.pipe(decoder);
+}
+
+// Dialogue turns plus the number of records too large or malformed to read.
+async function readTranscript(file) {
+  const turns = [];
+  let skipped = 0;
+  let chunks = [];
+  let size = 0;
+  let oversized = false;
+  const add = (bytes) => {
+    if (oversized || !bytes.length) return;
+    if (size + bytes.length > TRANSCRIPT_MAX_LINE_BYTES) { oversized = true; chunks = []; return; }
+    chunks.push(bytes);
+    size += bytes.length;
+  };
+  const endLine = (atEnd) => {
+    if (oversized) skipped++;
+    else if (size) {
+      let row;
+      try { row = JSON.parse(Buffer.concat(chunks, size).toString('utf8')); }
+      catch { if (!atEnd) skipped++; } // A provider still writing leaves a partial last line.
+      const message = transcriptMessage(row);
+      if (message) appendTranscriptMessage(turns, ...message);
+    }
+    chunks = [];
+    size = 0;
+    oversized = false;
+  };
+  const stream = transcriptStream(file);
+  try {
+    for await (const chunk of stream) {
+      let start = 0;
+      for (let lf = chunk.indexOf(10); lf >= 0; lf = chunk.indexOf(10, start)) {
+        add(chunk.subarray(start, lf));
+        endLine(false);
+        start = lf + 1;
+      }
+      add(chunk.subarray(start));
+    }
+  } catch (err) {
+    if (file.endsWith('.zstd') && !['ENOENT', 'EACCES', 'EISDIR'].includes(err.code)) throw new Error(`无法解压 zstd 会话记录：${file}`);
+    throw err;
+  }
+  endLine(true);
+  return { turns, skipped };
+}
+
+function renderTranscript(task, file, turns, skipped, { all = false, last = null } = {}) {
+  const command = foremanCommand();
+  const total = turns.length;
+  let out = `# 主会话原始对话脉络（任务：${task}）\n- 来源记录：${file}\n`;
+  if (skipped) out += `- 注意：有 ${skipped} 条记录过大或无法解析，已跳过，其中可能有用户原话（例如带多张截图的那一轮）。拿不准时用 ask 向发起方核对。\n`;
+  if (!total) return out + '- 未在记录中解析到用户对话轮次（可能为空会话或暂不支持的格式）。\n';
+  let indices = [...turns.keys()];
+  let omitted = null;
+  let scope = `全部 ${total} 轮`;
+  if (last != null) {
+    const start = Math.max(0, total - last);
+    indices = indices.slice(start);
+    if (start) scope = `最近 ${total - start} 轮（共 ${total} 轮）`;
+  } else if (!all && total > TRANSCRIPT_INLINE_LIMIT) {
+    const tailStart = total - TRANSCRIPT_RECENT_TURNS;
+    indices = [0, ...indices.slice(tailStart)];
+    omitted = [2, tailStart];
+    scope = `第 1 轮 + 最近 ${TRANSCRIPT_RECENT_TURNS} 轮（共 ${total} 轮，查看全部请加 --all）`;
+  }
+  out += `- 展示范围：${scope}\n`;
+  out += `- 说明：已自动过滤工具调用输出与系统提示噪音；前期被用户否决或改口的想法以用户后续确认为准。如发现交代书遗漏或压缩了用户原意，请直接用 \`${command} ask ${shellTask(task)}\` 与发起方核对。\n\n`;
+  for (const [position, index] of indices.entries()) {
+    if (position === 1 && omitted) {
+      const [from, to] = omitted;
+      out += `……（已省略第 ${from}–${to} 轮，共 ${to - from + 1} 轮；运行 \`${command} transcript ${shellTask(task)} --all\` 可查看完整脉络）……\n\n`;
+    }
+    const turn = turns[index];
+    out += `### 第 ${turn.index} 轮 · 用户原话\n${fitText(turn.user.join('\n\n'), TRANSCRIPT_USER_CAP)}\n`;
+    if (turn.assistant.length) {
+      const parts = turn.assistant;
+      // Progress chatter between the first and last reply rarely carries the decision.
+      const reply = parts.length <= 2 ? parts.join('\n\n')
+        : `${parts[0]}\n\n（中间省略 ${parts.length - 2} 段过程播报）\n\n${parts.at(-1)}`;
+      out += `\n**主会话回复：**\n${fitText(reply, TRANSCRIPT_ASSISTANT_CAP)}\n`;
+    }
+    out += '\n';
+  }
+  return out;
+}
+
+async function printTranscript(task, opts) {
+  const state = loadState(task);
+  const file = state.ownerSession?.transcriptPath || state.transcriptPath;
+  if (!file) throw new Error(`任务 ${task} 没有关联的主会话记录路径（发起方启动时可用 --transcript 传入）`);
+  try {
+    if (!fs.statSync(file).isFile()) throw new Error('not a file');
+    fs.accessSync(file, fs.constants.R_OK);
+  } catch { throw new Error(`无法读取主会话记录文件（不存在或不可读）：${file}`); }
+  const { turns, skipped } = await readTranscript(file);
+  process.stdout.write(renderTranscript(task, file, turns, skipped, opts));
+  return 0;
 }
 
 const MODEL_TIERS = { astra: 4, sol: 3, terra: 2, luna: 1 };
@@ -1026,9 +1469,12 @@ function physicalPath(file) {
 
 function buildArgs(state, lastFile, resume) {
   const o = state.options;
+  // Codex attaches images with -i; on resume they belong to the resume subcommand.
+  const images = (state.pendingImages ?? []).flatMap((image) => ['-i', image]);
   const args = [
     'exec', '--skip-git-repo-check', '--disable', 'unbounded_connection_retries', '--json',
-    '-s', o.fullAccess ? 'danger-full-access' : 'workspace-write', '-C', o.cd, '-m', o.model, '-c', `model_reasoning_effort="${o.effort}"`,
+    '-s', o.fullAccess ? 'danger-full-access' : 'workspace-write', '-C', o.cd, ...(resume ? [] : images),
+    '-m', o.model, '-c', `model_reasoning_effort="${o.effort}"`,
     '-c', `service_tier="${resolveCodexServiceTier(o, process.env)}"`,
     // Codex auto-approves MCP permission prompts with full access + never (including per-tool prompt mode).
     '-c', 'approval_policy="never"',
@@ -1036,9 +1482,16 @@ function buildArgs(state, lastFile, resume) {
   ];
   if (o.network) args.push('-c', 'sandbox_workspace_write.network_access=true');
   if (o.noProjectDoc) args.push('-c', 'project_doc_max_bytes=0');
-  if (state.artifactsDir) args.push('--add-dir', physicalPath(state.artifactsDir));
-  for (const d of o.addDirs) args.push('--add-dir', d);
-  return resume ? [...args, 'resume', state.threadId, '-'] : [...args, '-'];
+  for (const d of extraDirs(state)) args.push('--add-dir', d);
+  return resume ? [...args, 'resume', ...images, state.threadId, '-'] : [...args, '-'];
+}
+
+// Directories every agent may use besides the work dir: task materials, --add-dir and this round's image folders.
+function extraDirs(state) {
+  const dirs = state.artifactsDir ? [physicalPath(state.artifactsDir)] : [];
+  dirs.push(...state.options.addDirs);
+  for (const image of state.pendingImages ?? []) dirs.push(path.dirname(image));
+  return [...new Set(dirs)];
 }
 
 const dshPatchPath = (state) => path.join(runDir(state.task), 'dsh.patch.yml');
@@ -1056,8 +1509,7 @@ function buildDshArgs(state, resume) {
   // Launcher flags must precede the first headless flag: the rest is passed through.
   const args = ['--profile', 'headless', '--patch', dshPatchPath(state), '--json', '--approval-policy', 'never',
     '--permission-mode', state.options.fullAccess ? 'danger-full-access' : 'workspace-write', '--add-dir', runDir(state.task)];
-  if (state.artifactsDir) args.push('--add-dir', physicalPath(state.artifactsDir));
-  for (const d of state.options.addDirs) args.push('--add-dir', d);
+  for (const d of extraDirs(state)) args.push('--add-dir', d);
   if (resume) args.push('--session-id', state.threadId);
   return [...args, '-'];
 }
@@ -1099,8 +1551,7 @@ async function configureAgy(state, request, resolveSeries = false) {
 function buildAgyArgs(state, prompt, resume) {
   const args = ['-p', prompt, '--model', state.options.model, '--output-format', 'stream-json',
     '--dangerously-skip-permissions', '--add-dir', runDir(state.task)];
-  if (state.artifactsDir) args.push('--add-dir', physicalPath(state.artifactsDir));
-  for (const d of state.options.addDirs) args.push('--add-dir', d);
+  for (const d of extraDirs(state)) args.push('--add-dir', d);
   if (!state.options.fullAccess) args.push('--sandbox');
   if (resume) args.push('--conversation', state.threadId);
   return args;
@@ -1209,6 +1660,8 @@ function runTurn(state, prompt, review) {
   fs.writeFileSync(files.prompt, fullPrompt);
   const resume = Boolean(state.threadId);
   const turn = { n, resume, startedAt: now(), files };
+  // Retries of this round resend the images; finish() clears them so the next send does not.
+  if (state.pendingImages?.length) turn.images = state.pendingImages;
   state.turns.push(turn);
   state.intent = null;
   state.generatingSince = null;
@@ -1503,6 +1956,7 @@ async function runWithRetries(state, prompt) {
 async function finish(state, status, code, error) {
   state.waitingQuestions = [];
   state.waitingQuestionText = null;
+  state.pendingImages = null;
   state.status = status;
   state.error = error || null;
   state.endedAt = now();
@@ -1572,7 +2026,7 @@ function ensureOpen(task) {
 }
 function waitTimeout(m) {
   return `等了 ${m} 分钟没有收到回答。
-需要授权的操作请停下等待。其他问题按本轮「开工与沟通」处理，未明确时暂停相关工作并说明在等什么。用 inbox 查看迟到的回答。`;
+方向分歧、原意核对、要求升级给用户的问题，以及需要用户授权的操作：停下结束本轮，在交活报告里写明在等什么，不要按自己的倾向先做。其他不影响方向的小问题按提问时写的暂定做法继续，之后用 inbox 查看迟到的回答。`;
 }
 async function mailboxCommand(cmd, task, opts) {
   loadState(task);
@@ -1720,8 +2174,10 @@ async function main() {
   if (cmd === 'config') {
     const config = readDefaultsConfig();
     const roles = readMatouRolesConfig(config.defaults.agent);
-    const agent = roles?.defaultAgent ?? config.defaults.agent ?? 'codex';
-    const defaults = { agent, ...configuredDefaults(config.defaults, agent, config.ignored, roles) };
+    const defaultRole = roles?.version === 2 ? defaultV2Role(roles) : null;
+    const agent = defaultRole?.agent ?? roles?.defaultAgent ?? config.defaults.agent ?? 'codex';
+    const defaults = { agent, ...configuredDefaults(config.defaults, agent, config.ignored, roles, defaultRole) };
+    if (defaultRole) defaults.role = defaultRole.name;
     if (roles) {
       defaults.allowSubDispatch = roles.allowSubDispatch;
       if (agent === 'codex') defaults.serviceTier = resolveCodexServiceTier(defaults, process.env);
@@ -1799,7 +2255,7 @@ async function main() {
     console.log(rows.sort().join('\n') || '暂无任务');
     return 0;
   }
-  if (!['guideForTurn', 'review', 'start', 'send', 'resume', 'watch', 'status', 'stop', 'ask', 'answer', 'note', 'inbox', '_supervise', '_detach'].includes(cmd) || task == null) throw new Error(usage);
+  if (!['guideForTurn', 'review', 'start', 'send', 'resume', 'watch', 'status', 'stop', 'ask', 'answer', 'note', 'inbox', 'transcript', '_supervise', '_detach'].includes(cmd) || task == null) throw new Error(usage);
   if (!task || task.startsWith('.') || /[\s\p{White_Space}'"`/\\\0]/u.test(task) || Array.from(task).length > 40) {
     throw new Error('任务名不能包含空格、引号或斜杠，最长 40 个字');
   }
@@ -1809,6 +2265,7 @@ async function main() {
     return 0;
   }
   if (cmd === 'review') return reviewTurn(task, opts);
+  if (cmd === 'transcript') return printTranscript(task, opts);
   if (['ask', 'answer', 'note', 'inbox'].includes(cmd)) return mailboxCommand(cmd, task, opts);
   if (cmd === 'watch') return watch(task, undefined, opts.watchMin);
   if (cmd === '_detach') return detachSupervisor(task);
@@ -1835,7 +2292,7 @@ async function main() {
     const last = s.turns.at(-1);
     let lastMsg = '';
     try { lastMsg = fs.readFileSync(last.files.last, 'utf8').slice(0, 2000); } catch { /* none yet */ }
-    console.log(JSON.stringify({ task, workDir: s.options.cd, artifactsDir: s.artifactsDir || runDir(task), agent: s.agent || 'codex', model: s.options.model, effort: displayEffort(s), status: s.status, review: s.status === 'completed' ? readReview(task, last?.n) ?? { verdict: 'pending' } : undefined, alive: pidAlive(s.pid), idleSeconds: idle, threadId: s.threadId, turns: s.turns.map((t) => ({ n: t.n, result: t.result ?? 'running', error: t.error })), error: s.error }, null, 2));
+    console.log(JSON.stringify({ task, workDir: s.options.cd, artifactsDir: s.artifactsDir || runDir(task), agent: s.agent || 'codex', ...(s.roleName ? { role: s.roleName } : {}), model: s.options.model, effort: displayEffort(s), status: s.status, review: s.status === 'completed' ? readReview(task, last?.n) ?? { verdict: 'pending' } : undefined, alive: pidAlive(s.pid), idleSeconds: idle, threadId: s.threadId, turns: s.turns.map((t) => ({ n: t.n, result: t.result ?? 'running', error: t.error })), error: s.error }, null, 2));
     if (lastMsg) console.log(`\n--- last message ---\n${lastMsg}`);
     return 0;
   }
@@ -1864,19 +2321,74 @@ async function main() {
   if (previousState) heal(previousState);
   const configDefaults = cmd === 'start' ? readDefaultsConfig().defaults : {};
   const roles = readMatouRolesConfig(configDefaults.agent);
-  const agent = cmd === 'start' ? opts.agent ?? roles?.defaultAgent ?? configDefaults.agent ?? 'codex' : previousState.agent || 'codex';
+  let selectedRole = null;
+  let agent;
   if (cmd === 'start') {
-    const targetRole = roles?.agents?.find((a) => a.id === agent);
-    if (targetRole && targetRole.enabled === false) {
-      throw new Error(`Agent ${agentName({ agent })} 已在 Matou 派活设置中停用，禁止派活。`);
+    if (opts.role) {
+      const catalogList = roles?.version === 2
+        ? roles.roles
+        : roles?.version === 1
+          ? roles.agents.map((a) => ({
+            id: a.id,
+            name: AGENT_DISPLAY_NAMES[a.id] || a.id,
+            enabled: a.enabled !== false,
+            mode: a.mode === 'explicit' ? 'explicit' : 'auto',
+            agent: a.id,
+            model: a.model || defaultAgentParams(a.id).model,
+            effort: a.effort || defaultAgentParams(a.id).effort,
+            speed: a.speed,
+            role: typeof a.role === 'string' ? a.role : '',
+          }))
+          : BUILTIN_PRESET_ROLES;
+      selectedRole = findRoleInList(catalogList, opts.role);
+      if (!selectedRole) throw new Error(`未找到岗位「${opts.role}」，请运行 foreman roles 查看可用岗位。`);
+      if (!selectedRole.enabled) throw new Error(`岗位「${selectedRole.name}」已在 Matou 派活设置中停用，禁止派活。`);
+      if (opts.agent && opts.agent !== selectedRole.agent) {
+        throw new Error(`岗位「${selectedRole.name}」绑定的执行工具是 ${selectedRole.agent}，与 --agent ${opts.agent} 冲突。`);
+      }
+      agent = selectedRole.agent;
+    } else if (opts.agent) {
+      agent = opts.agent;
+      if (roles?.version === 2) {
+        if (!roles.roles.some((r) => r.enabled && r.agent === agent)) {
+          throw new Error(`Agent ${agentName({ agent })} 已在 Matou 派活设置中停用，禁止派活。`);
+        }
+        selectedRole = findV2RoleForAgent(roles, agent);
+      } else {
+        const targetRole = roles?.agents?.find((a) => a.id === agent);
+        if (targetRole && targetRole.enabled === false) {
+          throw new Error(`Agent ${agentName({ agent })} 已在 Matou 派活设置中停用，禁止派活。`);
+        }
+      }
+    } else if (roles?.version === 2) {
+      selectedRole = defaultV2Role(roles);
+      agent = selectedRole?.agent ?? roles.defaultAgent ?? 'codex';
+      if (!selectedRole || !roles.roles.some((r) => r.enabled && r.agent === agent)) {
+        throw new Error(`Agent ${agentName({ agent })} 已在 Matou 派活设置中停用，禁止派活。`);
+      }
+    } else {
+      agent = roles?.defaultAgent ?? configDefaults.agent ?? 'codex';
+      const targetRole = roles?.agents?.find((a) => a.id === agent);
+      if (targetRole && targetRole.enabled === false) {
+        throw new Error(`Agent ${agentName({ agent })} 已在 Matou 派活设置中停用，禁止派活。`);
+      }
     }
     const depth = Number(process.env.MATOU_FOREMAN_DEPTH) || 0;
     const parentAgent = process.env.MATOU_FOREMAN_PARENT_AGENT || '';
+    const targetV1Role = roles?.version === 1 ? roles.agents.find((a) => a.id === agent) : null;
     const canReceiveSubtask = roles
-      ? roles.allowSubDispatch && Boolean(parentAgent) && agent !== parentAgent && isAutoDispatchRole(targetRole)
+      ? roles.version === 1 && roles.allowSubDispatch && Boolean(parentAgent) && agent !== parentAgent && isAutoDispatchRole(targetV1Role)
       : parentAgent === 'codex' && agent === 'dsh';
     if (depth >= 1 && (depth !== 1 || !canReceiveSubtask)) {
       throw new Error('当前会话是 foreman 派出的执行者，禁止再次派活（防止递归套娃或已关闭二次转包）。');
+    }
+  } else {
+    agent = previousState.agent || 'codex';
+    if (opts.role) {
+      const q = opts.role.toLowerCase();
+      const same = (previousState.roleId && previousState.roleId.toLowerCase() === q)
+        || (previousState.roleName && previousState.roleName.toLowerCase() === q);
+      if (!same) throw new Error(`任务已绑定原有岗位，续跑不能更换 --role ${opts.role}。`);
     }
   }
   if (opts.agent && opts.agent !== agent) throw new Error(`Task ${task} uses --agent ${agent}; cannot switch agents on resume.`);
@@ -1887,10 +2399,15 @@ async function main() {
     if (!opts.cd) throw new Error(usage);
     if (!fs.existsSync(opts.cd) || !fs.statSync(opts.cd).isDirectory()) throw new Error(`Work dir does not exist: ${opts.cd}`);
     if (fs.existsSync(statePath(task))) throw new Error(`Task ${task} already exists; use resume or pick a new name.`);
-    const { brief, message, speed, transcript, agent: _agent, ...rest } = opts;
+    const { brief, message, speed, transcript, images, agent: _agent, role: _role, ...rest } = opts;
     state = { task, agent, createdAt: now(), status: 'new', threadId: null, pid: null, turns: [], options: {
-      ...configuredDefaults(configDefaults, agent, [], roles), fullAccess: true, ...rest,
+      ...configuredDefaults(configDefaults, agent, [], roles, selectedRole), fullAccess: true, ...rest,
     } };
+    if (selectedRole) {
+      state.roleId = selectedRole.id;
+      state.roleName = selectedRole.name;
+      state.roleText = selectedRole.role;
+    }
     if (transcript) state.transcriptPath = transcript;
     if (!roles) state.options.allowDshSubDispatch = true;
     if (agent === 'codex' && speed != null) state.options.speedOverride = speed;
@@ -1900,12 +2417,29 @@ async function main() {
     state = previousState;
     if (pidAlive(state.supervisorPid) || pidAlive(state.pid)) throw new Error(`Task ${task} 仍在运行 (still running).`);
     if (!state.threadId) throw new Error(`Task ${task} has no thread id yet; start it again under a new name.`);
+    let matchedV2Role = null;
     if (roles) {
       for (const key of SUPERVISION_FIELDS) if (roles[key] != null) state.options[key] = roles[key];
+      if (roles.version === 2) {
+        const hadRole = Boolean(state.roleId || state.roleName);
+        const exact = (state.roleId ? findRoleInList(roles.roles, state.roleId) : null)
+          || (state.roleName ? findRoleInList(roles.roles, state.roleName) : null);
+        const validExact = exact && exact.agent === agent ? exact : null;
+        matchedV2Role = validExact || findV2RoleForAgent(roles, agent);
+        const refreshFrom = validExact || (!hadRole ? matchedV2Role : null);
+        if (refreshFrom) {
+          state.roleId = refreshFrom.id;
+          state.roleName = refreshFrom.name;
+          state.roleText = refreshFrom.role;
+        }
+      }
     }
     for (const k of [...SUPERVISION_FIELDS, 'warnMin', 'backoffMin', 'model', 'effort']) if (opts[k] != null) state.options[k] = opts[k];
     if (agent === 'codex') {
-      if (roles) state.options.serviceTier = codexRoleSpeed(roles.agents.find((a) => a.id === 'codex'));
+      if (roles) {
+        const speedRole = roles.version === 2 ? matchedV2Role : roles.agents.find((a) => a.id === 'codex');
+        state.options.serviceTier = codexRoleSpeed(speedRole);
+      }
       if (opts.speed != null) state.options.speedOverride = opts.speed;
     }
     if (opts.model != null) delete state.options.modelRequest;
@@ -1915,6 +2449,7 @@ async function main() {
     throw new Error(usage);
   }
   state.agent = agent;
+  state.pendingImages = opts.images ?? null;
   if (roles) state.options.subDispatchPeers = configuredSubDispatchPeers(roles, agent);
   else delete state.options.subDispatchPeers;
   const agentStatusDir = process.env.MATOU_AGENT_STATUS_DIR;

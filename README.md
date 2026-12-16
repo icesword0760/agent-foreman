@@ -47,7 +47,7 @@ Agent Foreman is completely standalone and works in any terminal. When used insi
 
 - **Native Matou command.** Matching versions of Matou provide `mt-foreman`. Editing or resetting the handbook in Matou settings leaves standalone preferences intact.
 - **Bottom-bar HUD:** Every dispatched task projects live into Matou's bottom `Agents` pill and hover card showing agent, task name, model, effort/speed tier, current step, and elapsed time.
-- **Visual Dispatch Settings:** Tweak global defaults, per-agent niches, independent model/effort/speed presets, and the sub-dispatch toggle in **Settings → Dispatch** with instant effect.
+- **Visual Dispatch Settings:** Define custom **roles** (e.g., primary dev, UI design, independent reviewer, research) independently of the underlying CLI (`Codex`, `DSH`, `Antigravity`) in **Settings → Dispatch** with live dual-perspective previews (lead roster + worker prompt) and instant effect.
 
 ## Requirements
 
@@ -91,13 +91,14 @@ Commands in `skills/agent-foreman/scripts/foreman.mjs` (or `mt-foreman` inside M
 
 | Command | Purpose |
 |---|---|
-| `start <task> --cd <dir>` | Start a task; brief comes from stdin or `--brief <file>` (`--agent codex\|dsh\|agy`) |
+| `start <task> --cd <dir>` | Start a task; brief comes from stdin or `--brief <file>` (`--role <role>` to route by role with its model/effort/responsibilities injected, or `--agent codex\|dsh\|agy`; `--transcript <file>` to share the issuing conversation, repeatable `--image <file>` for screenshots) |
 | `review <task> <round> accept/rework/decision` | Record acceptance, rework, or a pending user decision with reasons from stdin or `--message <file>` |
-| `send <task>` | Continue the session with the previous review attached |
+| `send <task>` | Continue the session with the previous review attached (`--image <file>` attaches images to this round only) |
 | `watch <task>` | Re-attach to the live event stream |
 | `answer <task> [n]` / `note <task>` | Answer an exit-code-7 question / leave a mid-run note |
+| `transcript <task> [--last N\|--all]` | Used by workers: read the user's own words, image paths and main-session replies from the `--transcript` file, without tool output or secrets |
 | `status <task>` / `stop <task>` | Inspect / stop and clean up |
-| `roles` | Inspect active per-agent roles, default models, and sub-dispatch policy |
+| `roles` | Inspect active dispatch roles (v2 multi-role roster or legacy v1 per-agent niches) and their bound tools/models |
 | `guide <kickoff\|brief\|report\|review\|parallel\|reference>` | Read kickoff rules, the brief, delivery report, review steps, parallel guide, or CLI reference on demand |
 | `guide report <task> <round>` | Retrieve that round’s report template. Use kickoff or review in place of report for the corresponding rules |
 | `models` | Show how model keywords currently resolve |

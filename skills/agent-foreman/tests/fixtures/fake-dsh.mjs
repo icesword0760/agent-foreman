@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 
 const dir = process.env.FAKE_CODEX_STATE_DIR;
 fs.mkdirSync(dir, { recursive: true });
+process.stdin.setEncoding('utf8');
 let prompt = '';
 for await (const chunk of process.stdin) prompt += chunk;
 const argv = process.argv.slice(2);
